@@ -1,0 +1,75 @@
+# Builds MonitorSwitch.exe on GitHub's servers from the committed source and publishes it as a release,
+# with a SHA-256 checksum and a signed build-provenance attestation, so anyone can verify the download
+# was built from this repository. Runs when src/MonitorSwitch.cs changes on main (one release per version).
+name: Build release
+
+on:
+  push:
+    branches: [main]
+    paths: ['src/**', 'assets/**', '.github/workflows/release.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write       # create the release
+  id-token: write       # sign the provenance attestation
+  attestations: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version
+        id: ver
+        shell: pwsh
+        run: |
+          $m = Select-String -Path src/MonitorSwitch.cs -Pattern 'public const string Version = "([0-9.]+)"'
+          if (-not $m) { throw 'Version not found' }
+          "version=$($m.Matches[0].Groups[1].Value)" >> $env:GITHUB_OUTPUT
+
+      - name: Skip if this version is already released
+        id: exists
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "v${{ steps.ver.outputs.version }}" --repo "${{ github.repository }}" 2>$null
+          "exists=$([int]($LASTEXITCODE -eq 0))" >> $env:GITHUB_OUTPUT
+          $global:LASTEXITCODE = 0   # "not found" is the normal case, not a failure
+
+      - name: Build
+        if: steps.exists.outputs.exists == '0'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /codepage:65001 /target:winexe /optimize `
+            /win32icon:assets/MonitorSwitch.ico /out:dist/MonitorSwitch.exe `
+            /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Core.dll src/MonitorSwitch.cs
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+          $h = (Get-FileHash dist/MonitorSwitch.exe -Algorithm SHA256).Hash.ToLower()
+          "$h  MonitorSwitch.exe" | Out-File -Encoding ascii dist/MonitorSwitch.exe.sha256
+
+      - name: Attest build provenance
+        if: steps.exists.outputs.exists == '0'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/MonitorSwitch.exe
+
+      - name: Publish release
+        if: steps.exists.outputs.exists == '0'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          $notes = @"
+          Download **MonitorSwitch.exe**, double-click it and press OK. Uninstall from Settings > Apps.
+
+          Built by GitHub Actions from commit ${{ github.sha }}. Verify the download:
+          - SHA-256: see MonitorSwitch.exe.sha256
+          - Provenance: ``gh attestation verify MonitorSwitch.exe --repo ${{ github.repository }}``
+
+          The exe is not code-signed, so Windows SmartScreen may warn the first time (More info > Run anyway).
+          "@
+          gh release create "v$v" dist/MonitorSwitch.exe dist/MonitorSwitch.exe.sha256 --repo "${{ github.repository }}" --title "Monitors v$v" --notes $notes

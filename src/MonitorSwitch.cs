@@ -1,6 +1,6 @@
 // MonitorSwitch - turn monitors on/off and pick the main display from any screen.
-// Open it: the button on every screen's taskbar, Ctrl+Alt+M, the tray icon, or the Start menu.
-// CLI: --list | --only NAME | --set NAME1,NAME2 | --all | --primary NAME | --settings | --snapshot FILE.png
+// Open it: the button on every screen's taskbar, Win+Ctrl+M, the tray icon, or the Start menu.
+// CLI: --list | --only NAME | --set NAME1,NAME2 | --all | --primary NAME | --orient NAME ORIENTATION | --settings | --snapshot FILE.png [layout]
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -10,6 +10,11 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
+
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+[assembly: System.Reflection.AssemblyTitle("Monitors (MonitorSwitch)")]
+[assembly: System.Reflection.AssemblyVersion("1.1.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.1.0.0")]
 
 static class Ccd
 {
@@ -47,6 +52,9 @@ static class Ccd
     public class Monitor
     {
         public string Name; public LUID Adapter; public uint TargetId; public bool Active; public bool Primary; public string Gdi; public int X;
+        public int Y, Width, Height;
+        public int Orientation;   // 0 = landscape, 1 = portrait, 2 = landscape (flipped), 3 = portrait (flipped)
+        public static readonly string[] OrientationNames = { "Landscape", "Portrait", "Landscape (flipped)", "Portrait (flipped)" };
         public string Key { get { return Adapter.Low + ":" + Adapter.High + ":" + TargetId; } }
     }
 
@@ -103,10 +111,21 @@ static class Ccd
             if (p.source.modeInfoIdx < modes.Length && modes[p.source.modeInfoIdx].infoType == 1)
             {
                 var sm = modes[p.source.modeInfoIdx];
-                m.X = sm.posX; m.Primary = sm.posX == 0 && sm.posY == 0;
+                m.X = sm.posX; m.Y = sm.posY; m.Width = (int)sm.width; m.Height = (int)sm.height;
+                m.Primary = sm.posX == 0 && sm.posY == 0;
+            }
+            // DISPLAYCONFIG_ROTATION: 1 = none, 2 = 90, 3 = 180, 4 = 270 (Windows calls 90 "Portrait")
+            switch (p.target.rotation)
+            {
+                case 2: m.Orientation = 1; break;
+                case 3: m.Orientation = 2; break;
+                case 4: m.Orientation = 3; break;
+                default: m.Orientation = 0; break;
             }
         }
         var list = result.Values.ToList();
+        foreach (var m in list)
+            if (m.Active && (m.Orientation % 2 == 1) != (m.Height > m.Width)) { int t = m.Width; m.Width = m.Height; m.Height = t; }
         foreach (var g in list.GroupBy(x => x.Name).Where(g => g.Count() > 1)) { int i = 1; foreach (var m in g) m.Name += " #" + (i++); }
         return list.OrderBy(m => m.Name).ToList();
     }
@@ -132,6 +151,57 @@ static class Ccd
         if (r != 0) r = SetDisplayConfig((uint)arr.Length, arr, 0, null, SDC_APPLY | SDC_USE_SUPPLIED | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE);
         if (r != 0) throw new Exception("Windows refused that monitor setup (error " + r + ").");
     }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct DEVMODE
+    {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
+        public short dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra;
+        public int dmFields, dmPositionX, dmPositionY, dmDisplayOrientation, dmDisplayFixedOutput;
+        public short dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName;
+        public short dmLogPixels;
+        public int dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency;
+        public int dmICMMethod, dmICMIntent, dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight;
+    }
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettings(string device, int mode, ref DEVMODE dm);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsEx(string device, ref DEVMODE dm, IntPtr hwnd, uint flags, IntPtr param);
+
+    // Rotate one active monitor. orientation: 0 landscape, 1 portrait, 2 landscape flipped, 3 portrait flipped.
+    // Returns true if Windows says a restart is needed for the change to show (it is saved either way).
+    public static bool SetOrientation(string gdiName, int orientation)
+    {
+        if (orientation < 0 || orientation > 3) throw new ArgumentOutOfRangeException("orientation");
+        if (string.IsNullOrEmpty(gdiName)) throw new Exception("That monitor isn't on.");
+        var dm = new DEVMODE(); dm.dmSize = (short)Marshal.SizeOf(typeof(DEVMODE));
+        if (!EnumDisplaySettings(gdiName, -1 /*ENUM_CURRENT_SETTINGS*/, ref dm)) throw new Exception("Couldn't read that monitor's settings.");
+        if (dm.dmDisplayOrientation == orientation) return false;
+        bool wasTall = dm.dmDisplayOrientation % 2 == 1, willBeTall = orientation % 2 == 1;
+        if (wasTall != willBeTall) { int t = dm.dmPelsWidth; dm.dmPelsWidth = dm.dmPelsHeight; dm.dmPelsHeight = t; }
+        dm.dmDisplayOrientation = orientation;
+        dm.dmFields = 0x80 /*DM_DISPLAYORIENTATION*/ | 0x80000 /*DM_PELSWIDTH*/ | 0x100000 /*DM_PELSHEIGHT*/;
+        int r = ChangeDisplaySettingsEx(gdiName, ref dm, IntPtr.Zero, 0x1 /*CDS_UPDATEREGISTRY*/, IntPtr.Zero);
+        if (r == 1 /*DISP_CHANGE_RESTART*/) return true;
+        if (r != 0) throw new Exception("Windows refused that orientation (error " + r + ").");
+        return false;
+    }
+
+    // Put back an earlier on/off + main-display setup. If that fails, turn every connected screen on
+    // (extend) so the user is never left on a screen they can't see.
+    public static void Restore(List<Monitor> before, string mainKey)
+    {
+        try
+        {
+            Apply(before); Thread.Sleep(1500);
+            if (mainKey != null && before.Count > 1) SetPrimary(mainKey);
+        }
+        catch
+        {
+            try { SetDisplayConfig(0, null, 0, null, SDC_APPLY | 0x4 /*SDC_TOPOLOGY_EXTEND*/); } catch { }
+        }
+    }
+
+    public static int DevModeSize() { return Marshal.SizeOf(typeof(DEVMODE)); }
 
     // Make one active monitor the main display by shifting the desktop so it sits at 0,0.
     public static void SetPrimary(string key)
@@ -188,6 +258,8 @@ class Popup : Form
 
     List<Ccd.Monitor> mons = new List<Ccd.Monitor>();
     readonly HashSet<string> sel = new HashSet<string>();
+    int tab;              // 0 = Monitors, 1 = Layout
+    const int MapH = 150, OrientRowH = 70;
     string main;          // key of the monitor that should be the main display
     string here;          // key of the monitor the popup was opened on
     Screen screen;
@@ -219,7 +291,25 @@ class Popup : Form
         sel.Clear(); foreach (var m in mons.Where(m => m.Active)) sel.Add(m.Key);
         var p = mons.FirstOrDefault(m => m.Primary); main = p != null ? p.Key : null;
         var h = mons.FirstOrDefault(m => m.Gdi != null && m.Gdi.Equals(on.DeviceName, StringComparison.OrdinalIgnoreCase)); here = h != null ? h.Key : null;
-        Height = Pad + 34 + 22 + mons.Count * (RowH + 8) + 8 + 38 + 10 + 40 + 10 + 34 + 26 + Pad;
+        ResizeForTab();
+        Invalidate();
+    }
+
+    public void ShowLayoutTab() { tab = 1; ResizeForTab(); }
+
+    void ResizeForTab()
+    {
+        int header = Pad + 34 + 36 + 22;
+        if (tab == 0) Height = header + mons.Count * (RowH + 8) + 8 + 38 + 10 + 40 + 10 + 34 + 26 + Pad;
+        else Height = header + MapH + 12 + mons.Count(m => m.Active) * (OrientRowH + 8) + 26 + Pad;
+    }
+
+    void SwitchTab(int t)
+    {
+        if (tab == t) return;
+        tab = t; status = "";
+        var bottom = Bottom; ResizeForTab();
+        Top = Math.Max(screen != null ? screen.WorkingArea.Top + 8 : 0, bottom - Height);   // grow upward, stay on screen
         Invalidate();
     }
 
@@ -244,6 +334,12 @@ class Popup : Form
         TextRenderer.DrawText(g, "Monitors", FTitle, new Point(Pad - 2, y), TextC);
         DrawBtn(g, new Rectangle(W - Pad - 28, y + 2, 28, 28), "✕", false, "close", () => Hide());
         y += 34;
+        // tabs
+        int tw = (W - Pad * 2) / 2;
+        Tab(g, new Rectangle(Pad, y, tw, 30), "Monitors", tab == 0, () => SwitchTab(0));
+        Tab(g, new Rectangle(Pad + tw, y, tw, 30), "Layout & orientation", tab == 1, () => SwitchTab(1));
+        y += 36;
+        if (tab == 1) { PaintLayout(g, y); return; }
         TextRenderer.DrawText(g, "Click to switch on/off, then Apply. Set main applies instantly.", FSub, new Point(Pad, y), Dim);
         y += 22;
 
@@ -291,10 +387,75 @@ class Popup : Form
         y += 40 + 10;
         DrawBtn(g, new Rectangle(Pad, y, W - Pad * 2, 34), "Open Windows display settings on this screen", false, "settings", () =>
         {
-            Hide(); var s = screen; new Thread(() => Win.OpenDisplaySettingsOn(s)).Start();
+            Hide(); var s = screen; new Thread(() => Win.OpenDisplaySettingsOn(s)) { IsBackground = true }.Start();
         });
         y += 34 + 6;
         TextRenderer.DrawText(g, status, FSub, new Rectangle(Pad, y, W - Pad * 2, 20), Color.FromArgb(255, 160, 120), TextFormatFlags.EndEllipsis);
+    }
+
+    void Tab(Graphics g, Rectangle r, string text, bool active, Action a)
+    {
+        bool hov = r.Contains(mouse);
+        if (active || hov) using (var b = new SolidBrush(active ? Card : Color.FromArgb(38, 38, 38))) g.FillRectangle(b, r);
+        if (active) using (var b = new SolidBrush(Accent)) g.FillRectangle(b, r.X + 12, r.Bottom - 3, r.Width - 24, 3);
+        TextRenderer.DrawText(g, text, FBtn, r, active ? TextC : Dim, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+        hits.Add(new Hit { R = r, Do = a, Id = "tab" });
+    }
+
+    void PaintLayout(Graphics g, int y)
+    {
+        TextRenderer.DrawText(g, "How Windows has your screens arranged (read live).", FSub, new Point(Pad, y), Dim);
+        y += 22;
+        var act = mons.Where(m => m.Active && m.Width > 0).ToList();
+        var map = new Rectangle(Pad, y, W - Pad * 2, MapH);
+        using (var path = Round(map, 8)) using (var b = new SolidBrush(Color.FromArgb(26, 26, 26))) g.FillPath(b, path);
+        if (act.Count > 0)
+        {
+            int minX = act.Min(m => m.X), minY = act.Min(m => m.Y), maxX = act.Max(m => m.X + m.Width), maxY = act.Max(m => m.Y + m.Height);
+            float sc = Math.Min((map.Width - 24f) / Math.Max(1, maxX - minX), (map.Height - 24f) / Math.Max(1, maxY - minY));
+            float ox = map.X + (map.Width - (maxX - minX) * sc) / 2, oy = map.Y + (map.Height - (maxY - minY) * sc) / 2;
+            foreach (var m in act)
+            {
+                var r = new Rectangle((int)(ox + (m.X - minX) * sc) + 2, (int)(oy + (m.Y - minY) * sc) + 2, (int)(m.Width * sc) - 4, (int)(m.Height * sc) - 4);
+                bool isHere = m.Key == here;
+                using (var b = new SolidBrush(isHere ? Color.FromArgb(40, 76, 194, 255) : Card)) g.FillRectangle(b, r);
+                using (var pen = new Pen(m.Primary ? Accent : Color.FromArgb(110, 110, 110), m.Primary ? 2 : 1)) g.DrawRectangle(pen, r);
+                var label = m.Name + "\n" + m.Width + "×" + m.Height + (m.Primary ? "\n★ main" : "");
+                TextRenderer.DrawText(g, label, FSub, r, TextC, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak);
+            }
+        }
+        y += MapH + 12;
+
+        foreach (var m in act)
+        {
+            var r = new Rectangle(Pad, y, W - Pad * 2, OrientRowH);
+            using (var path = Round(r, 8)) using (var b = new SolidBrush(Card)) g.FillPath(b, path);
+            TextRenderer.DrawText(g, m.Name + (m.Key == here ? "  ·  this screen" : ""), FName, new Point(r.X + 12, r.Y + 6), TextC);
+            int segW = (r.Width - 24) / 4;
+            string[] shortNames = { "Landscape", "Portrait", "Land. flip", "Port. flip" };
+            for (int o = 0; o < 4; o++)
+            {
+                var sr = new Rectangle(r.X + 12 + o * segW, r.Y + 32, segW - 4, 28);
+                int oo = o; var mm = m;
+                Pill(g, sr, shortNames[o], m.Orientation == o, () => SetOrientation(mm, oo));
+            }
+            y += OrientRowH + 8;
+        }
+        TextRenderer.DrawText(g, status, FSub, new Rectangle(Pad, y, W - Pad * 2, 20), Color.FromArgb(255, 160, 120), TextFormatFlags.EndEllipsis);
+    }
+
+    void SetOrientation(Ccd.Monitor m, int orientation)
+    {
+        if (m.Orientation == orientation) return;
+        int previous = m.Orientation; string gdi = m.Gdi;
+        try
+        {
+            bool restartNeeded = Ccd.SetOrientation(gdi, orientation);
+            Hide();
+            KeepDialog.Ask(() => { try { Ccd.SetOrientation(gdi, previous); } catch { } });
+            if (restartNeeded) MessageBox.Show("Windows will finish rotating this screen after a restart.", "Monitors");
+        }
+        catch (Exception ex) { status = ex.Message; Invalidate(); }
     }
 
     void Toggle(string key)
@@ -307,29 +468,23 @@ class Popup : Form
 
     void Commit()
     {
+        var want = mons.Where(m => sel.Contains(m.Key)).ToList();
+        var before = mons.Where(m => m.Active).ToList();
+        var beforeMain = mons.FirstOrDefault(m => m.Primary);
+        string beforeMainKey = beforeMain != null ? beforeMain.Key : null;
+        bool topologyChanges = mons.Any(m => m.Active != sel.Contains(m.Key));
+        bool mainChanges = main != null && want.Count > 1 && beforeMainKey != main;
+        if (!topologyChanges && !mainChanges) { Hide(); return; }
+        bool changed = false;
         try
         {
-            var want = mons.Where(m => sel.Contains(m.Key)).ToList();
-            var before = mons.Where(m => m.Active).ToList();
-            var beforeMain = mons.FirstOrDefault(m => m.Primary);
-            bool topologyChanges = mons.Any(m => m.Active != sel.Contains(m.Key));
-            bool mainChanges = main != null && want.Count > 1 && (beforeMain == null || beforeMain.Key != main);
-            if (!topologyChanges && !mainChanges) { Hide(); return; }
-            if (topologyChanges) { Ccd.Apply(want); Thread.Sleep(1500); }
-            if (mainChanges) Ccd.SetPrimary(main);
-            Hide();
-            // Like Windows: if nobody confirms within 15 s (e.g. you can't see any screen), switch back.
-            KeepDialog.Ask(() =>
-            {
-                try
-                {
-                    Ccd.Apply(before); Thread.Sleep(1500);
-                    if (beforeMain != null && before.Count > 1) Ccd.SetPrimary(beforeMain.Key);
-                }
-                catch { }
-            });
+            if (topologyChanges) { changed = true; Ccd.Apply(want); Thread.Sleep(1500); }
+            if (mainChanges) { changed = true; Ccd.SetPrimary(main); }
         }
-        catch (Exception ex) { status = ex.Message; Invalidate(); }
+        catch (Exception ex) { status = ex.Message; }
+        // Even if a step failed half-way, something may have changed: always offer the 15 s revert.
+        if (changed) { Hide(); KeepDialog.Ask(() => Ccd.Restore(before, beforeMainKey)); }
+        else Invalidate();
     }
 
     void DrawBtn(Graphics g, Rectangle r, string text, bool primary, string id, Action a)
@@ -409,8 +564,15 @@ class KeepDialog : Form
         var revertBtn = new Button { Text = "Revert", Location = new Point(220, 92), Size = new Size(180, 38), FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(50, 50, 50), ForeColor = Color.White };
         keepBtn.FlatAppearance.BorderSize = 0; revertBtn.FlatAppearance.BorderSize = 0;
         keepBtn.Click += (s, e) => CloseAll();
+        // Don't let a stray Enter / key-repeat confirm on a screen you can't see: Keep needs a real click,
+        // and only after the box has been up for a moment.
+        keepBtn.TabStop = false; keepBtn.Enabled = false;
+        var arm = new System.Windows.Forms.Timer { Interval = 1200 };
+        arm.Tick += (s, e) => { arm.Stop(); arm.Dispose(); if (!keepBtn.IsDisposed) keepBtn.Enabled = true; };
+        arm.Start();
         revertBtn.Click += (s, e) => { var r = revert; CloseAll(); if (r != null) r(); };
         Controls.Add(title); Controls.Add(countdown); Controls.Add(keepBtn); Controls.Add(revertBtn);
+        ActiveControl = revertBtn;
         Paint += (s, e) => { using (var p = new Pen(Color.FromArgb(76, 194, 255))) e.Graphics.DrawRectangle(p, 0, 0, Width - 1, Height - 1); };
         UpdateText();
     }
@@ -499,7 +661,18 @@ class ScreenButtons
     public ScreenButtons(Action openPanel)
     {
         open = openPanel;
-        try { foreach (var line in System.IO.File.ReadAllLines(posFile)) { var p = line.Split('|'); saved[p[0]] = new Point(int.Parse(p[1]), int.Parse(p[2])); } } catch { }
+        string[] lines = new string[0];
+        try { if (System.IO.File.Exists(posFile)) lines = System.IO.File.ReadAllLines(posFile); } catch { }
+        foreach (var line in lines.Take(64))
+        {
+            // name|x|y  (split from the end so a '|' in a monitor name can't break it)
+            int b = line.LastIndexOf('|'); if (b <= 0) continue;
+            int a = line.LastIndexOf('|', b - 1); if (a <= 0) continue;
+            int x, y;
+            if (int.TryParse(line.Substring(a + 1, b - a - 1), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out x) &&
+                int.TryParse(line.Substring(b + 1), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out y))
+                saved[line.Substring(0, a)] = new Point(x, y);
+        }
         Microsoft.Win32.SystemEvents.DisplaySettingsChanged += (s, e) => { layoutSig = ""; };
         timer = new System.Windows.Forms.Timer { Interval = 1000 };
         timer.Tick += (s, e) => Tick();
@@ -583,7 +756,166 @@ class HotkeyWindow : NativeWindow
 {
     readonly Action onHotkey;
     public HotkeyWindow(Action a) { onHotkey = a; CreateHandle(new CreateParams()); }
-    protected override void WndProc(ref Message m) { if (m.Msg == 0x0312) onHotkey(); base.WndProc(ref m); }
+    protected override void WndProc(ref Message m) { if (m.Msg == 0x0312 && m.WParam == (IntPtr)1) onHotkey(); base.WndProc(ref m); }
+}
+
+// One-click install / uninstall. Everything is per-user (no admin): %LOCALAPPDATA%\MonitorSwitch,
+// Startup + Start menu shortcuts, and an entry in Settings > Apps (HKCU only).
+static class Installer
+{
+    public const string Version = "1.1.0";
+    const string AppName = "Monitors (MonitorSwitch)";
+    const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\MonitorSwitch";
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool DeleteFile(string path);
+
+    public static string Dir
+    {
+        get
+        {
+            var root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (string.IsNullOrEmpty(root) || !System.IO.Path.IsPathRooted(root)) throw new Exception("Can't find your AppData\\Local folder.");
+            return System.IO.Path.Combine(root, "MonitorSwitch");
+        }
+    }
+    static readonly string[] OurFiles = { "MonitorSwitch.exe", "positions.txt", "MonitorSwitch.ico" };
+    public static string Exe { get { return System.IO.Path.Combine(Dir, "MonitorSwitch.exe"); } }
+    static string Self { get { return System.IO.Path.GetFullPath(Application.ExecutablePath); } }
+    public static bool RunningInstalled { get { return string.Equals(Self, System.IO.Path.GetFullPath(Exe), StringComparison.OrdinalIgnoreCase); } }
+
+    static string StartupLnk { get { return System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup), "MonitorSwitch.lnk"); } }
+    static string MenuLnk { get { return System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Monitors.lnk"); } }
+    static string UninstallLnk { get { return System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Uninstall Monitors.lnk"); } }
+    static string DesktopLnk { get { return System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Monitors.lnk"); } }
+
+    // Double-clicked from Downloads etc.: ask, install, start.
+    public static int Prompt()
+    {
+        bool update = System.IO.File.Exists(Exe);
+        Version installed = null;
+        try { if (update) installed = new Version(FileVersionInfo.GetVersionInfo(Exe).FileVersion); } catch { }
+        var mine = typeof(Installer).Assembly.GetName().Version;
+        string msg = installed != null && installed > mine
+            ? "A newer version (" + installed + ") is already installed.\n\nReplace it with this older version " + Version + "?"
+            : update
+            ? "Update Monitors to version " + Version + "?"
+            : "Install Monitors?\n\n" +
+              "Adds a small button to every screen's taskbar for turning monitors on/off, picking the main display and rotating screens. " +
+              "No admin rights needed. It installs to your AppData folder, adds itself to Startup and the Start menu, " +
+              "and lists itself under Settings > Apps.\n\n" +
+              "Uninstall any time from Settings > Apps, or 'Uninstall Monitors' in the Start menu.";
+        if (MessageBox.Show(msg, "Monitors " + Version, MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK) return 1;
+        try { Install(); }
+        catch (Exception ex) { MessageBox.Show("Install failed: " + ex.Message, "Monitors", MessageBoxButtons.OK, MessageBoxIcon.Error); return 1; }
+        Process.Start(new ProcessStartInfo(Exe) { UseShellExecute = false, WorkingDirectory = Dir });
+        return 0;
+    }
+
+    public static void Install()
+    {
+        StopOthers();
+        System.IO.Directory.CreateDirectory(Dir);
+        if (!RunningInstalled)
+        {
+            System.IO.File.Copy(Self, Exe, true);
+            // The user just chose to install this copy, so drop the downloaded-file marker on the installed copy
+            // (otherwise Windows can show a security prompt every time it starts with Windows).
+            DeleteFile(Exe + ":Zone.Identifier");
+        }
+        Shortcut(StartupLnk, "--background", "Monitors");
+        Shortcut(MenuLnk, "", "Switch monitors on/off, pick the main display, rotate screens");
+        Shortcut(UninstallLnk, "--uninstall", "Remove Monitors from this PC");
+        using (var k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(UninstallKey))
+        {
+            k.SetValue("DisplayName", AppName);
+            k.SetValue("DisplayVersion", Version);
+            k.SetValue("Publisher", "MonitorSwitch");
+            k.SetValue("DisplayIcon", Exe + ",0");
+            k.SetValue("InstallLocation", Dir);
+            k.SetValue("UninstallString", "\"" + Exe + "\" --uninstall");
+            k.SetValue("QuietUninstallString", "\"" + Exe + "\" --uninstall-quiet");
+            k.SetValue("URLInfoAbout", "https://github.com/moritzschuster1-pixel/MonitorSwitch");
+            k.SetValue("NoModify", 1, Microsoft.Win32.RegistryValueKind.DWord);
+            k.SetValue("NoRepair", 1, Microsoft.Win32.RegistryValueKind.DWord);
+            k.SetValue("EstimatedSize", (int)Math.Max(1, new System.IO.FileInfo(Exe).Length / 1024), Microsoft.Win32.RegistryValueKind.DWord);
+        }
+    }
+
+    public static int Uninstall(bool quiet)
+    {
+        if (!quiet && MessageBox.Show("Remove Monitors from this PC?\n\nYour monitors stay set up exactly as they are now.", "Monitors",
+                MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return 1;
+        StopOthers();
+        foreach (var l in new[] { StartupLnk, MenuLnk, UninstallLnk }) TryDelete(l);
+        if (ShortcutPointsHere(DesktopLnk)) TryDelete(DesktopLnk);
+        try { Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(UninstallKey, false); } catch { }
+
+        string dir = Dir;
+        // Only ever delete our own files, then the folder if (and only if) it's now empty.
+        foreach (var f in OurFiles) if (!(RunningInstalled && f == "MonitorSwitch.exe")) TryDelete(System.IO.Path.Combine(dir, f));
+        if (!quiet) MessageBox.Show("Monitors has been removed.", "Monitors", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        if (RunningInstalled)
+        {
+            // Our own exe is still running, so a hidden cmd removes it (and the then-empty folder) after we exit.
+            // The path is built only from %LOCALAPPDATA%; refuse anything cmd could misread.
+            if (dir.IndexOfAny(new[] { '"', '%', '^', '&', '|', '<', '>', '!' }) < 0)
+            {
+                string cmd = System.IO.Path.Combine(Environment.SystemDirectory, "cmd.exe");
+                Process.Start(new ProcessStartInfo(cmd, "/d /c ping -n 3 127.0.0.1 >nul & del /f /q \"" + Exe + "\" & rmdir \"" + dir + "\"")
+                    { CreateNoWindow = true, UseShellExecute = false, WindowStyle = ProcessWindowStyle.Hidden, WorkingDirectory = Environment.SystemDirectory });
+            }
+        }
+        else { try { System.IO.Directory.Delete(dir, false); } catch { } }
+        return 0;
+    }
+
+    static void StopOthers()
+    {
+        int me = Process.GetCurrentProcess().Id;
+        foreach (var p in Process.GetProcessesByName("MonitorSwitch"))
+        {
+            try
+            {
+                if (p.Id == me) continue;
+                string file = null; try { file = p.MainModule.FileName; } catch { }
+                // Only stop our own installed copy; skip anything we can't positively identify.
+                if (file == null || !string.Equals(System.IO.Path.GetFullPath(file), System.IO.Path.GetFullPath(Exe), StringComparison.OrdinalIgnoreCase)) continue;
+                p.Kill(); p.WaitForExit(3000);
+            }
+            catch { }
+        }
+    }
+
+    static void TryDelete(string f) { try { if (System.IO.File.Exists(f)) System.IO.File.Delete(f); } catch { } }
+
+    static object Shell() { return Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell")); }
+
+    static void Shortcut(string lnk, string args, string desc)
+    {
+        object sh = Shell();
+        object sc = sh.GetType().InvokeMember("CreateShortcut", System.Reflection.BindingFlags.InvokeMethod, null, sh, new object[] { lnk });
+        var t = sc.GetType(); var set = System.Reflection.BindingFlags.SetProperty;
+        t.InvokeMember("TargetPath", set, null, sc, new object[] { Exe });
+        t.InvokeMember("Arguments", set, null, sc, new object[] { args });
+        t.InvokeMember("Description", set, null, sc, new object[] { desc });
+        t.InvokeMember("WorkingDirectory", set, null, sc, new object[] { Dir });
+        t.InvokeMember("IconLocation", set, null, sc, new object[] { Exe + ",0" });
+        t.InvokeMember("Save", System.Reflection.BindingFlags.InvokeMethod, null, sc, null);
+        Marshal.FinalReleaseComObject(sc); Marshal.FinalReleaseComObject(sh);
+    }
+
+    static bool ShortcutPointsHere(string lnk)
+    {
+        if (!System.IO.File.Exists(lnk)) return false;
+        try
+        {
+            object sh = Shell();
+            object sc = sh.GetType().InvokeMember("CreateShortcut", System.Reflection.BindingFlags.InvokeMethod, null, sh, new object[] { lnk });
+            var target = (string)sc.GetType().InvokeMember("TargetPath", System.Reflection.BindingFlags.GetProperty, null, sc, null);
+            Marshal.FinalReleaseComObject(sc); Marshal.FinalReleaseComObject(sh);
+            return string.Equals(System.IO.Path.GetFullPath(target), System.IO.Path.GetFullPath(Exe), StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
 }
 
 static class Program
@@ -591,7 +923,10 @@ static class Program
     [DllImport("kernel32.dll")] static extern bool AttachConsole(int pid);
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr h);
-    const string ShowEventName = "MonitorSwitch_Show";
+    [DllImport("kernel32.dll")] static extern bool SetDefaultDllDirectories(uint flags);
+    static string UserTag { get { try { return System.Security.Principal.WindowsIdentity.GetCurrent().User.Value; } catch { return Environment.UserName; } } }
+    static string ShowEventName { get { return @"Local\MonitorSwitch_Show_" + UserTag; } }
+    static string MutexName { get { return @"Local\MonitorSwitch_" + UserTag; } }
 
     public static Icon MakeIcon()
     {
@@ -609,11 +944,18 @@ static class Program
     [STAThread]
     static int Main(string[] args)
     {
+        // Load system DLLs only from System32, never from the folder the exe was downloaded to.
+        try { SetDefaultDllDirectories(0x800 /*LOAD_LIBRARY_SEARCH_SYSTEM32*/); } catch { }
         SetProcessDPIAware();
         Application.EnableVisualStyles();
+        if (args.Length > 0 && args[0] == "--install") { try { Installer.Install(); return 0; } catch { return 1; } }
+        if (args.Length > 0 && args[0] == "--uninstall") return Installer.Uninstall(false);
+        if (args.Length > 0 && args[0] == "--uninstall-quiet") return Installer.Uninstall(true);
         if (args.Length > 0 && args[0] != "--background") return Cli(args);
+        // Double-clicked from anywhere but the install folder: offer to install.
+        if (args.Length == 0 && !Installer.RunningInstalled) return Installer.Prompt();
 
-        bool fresh; var mutex = new Mutex(true, "MonitorSwitchTray", out fresh);
+        bool fresh; var mutex = new Mutex(true, MutexName, out fresh);
         if (!fresh)
         {
             // Already running: ask it to pop up on the screen under the mouse.
@@ -630,13 +972,26 @@ static class Program
         new Thread(() => { while (true) { ev.WaitOne(); show(); } }) { IsBackground = true }.Start();
 
         var hk = new HotkeyWindow(show);
-        Win.RegisterHotKey(hk.Handle, 1, 0x0002 | 0x0001 | 0x4000, (uint)Keys.M); // Ctrl+Alt+M
+        // Win+Ctrl+M (Ctrl+Alt would clash with AltGr on many keyboard layouts). Fallback: Ctrl+Shift+Alt+M.
+        string hotkey = "Win+Ctrl+M";
+        if (!Win.RegisterHotKey(hk.Handle, 1, 0x0008 | 0x0002 | 0x4000, (uint)Keys.M))
+        {
+            hotkey = Win.RegisterHotKey(hk.Handle, 1, 0x0002 | 0x0004 | 0x0001 | 0x4000, (uint)Keys.M) ? "Ctrl+Shift+Alt+M" : null;
+        }
 
-        var tray = new NotifyIcon { Icon = MakeIcon(), Text = "Monitors (Ctrl+Alt+M)", Visible = true };
+        var tray = new NotifyIcon { Icon = MakeIcon(), Text = hotkey != null ? "Monitors (" + hotkey + ")" : "Monitors", Visible = true };
         tray.MouseUp += (s, e) => { if (e.Button == MouseButtons.Left) show(); };
         var menu = new ContextMenuStrip();
         menu.Items.Add("Open", null, (s, e) => show());
-        menu.Items.Add("All monitors on", null, (s, e) => { try { Ccd.Apply(Ccd.List()); } catch (Exception ex) { MessageBox.Show(ex.Message); } });
+        menu.Items.Add("All monitors on", null, (s, e) =>
+        {
+            List<Ccd.Monitor> all; List<Ccd.Monitor> before; string beforeMain = null;
+            try { all = Ccd.List(); before = all.Where(m => m.Active).ToList(); var pm = all.FirstOrDefault(m => m.Primary); if (pm != null) beforeMain = pm.Key; }
+            catch (Exception ex) { MessageBox.Show(ex.Message); return; }
+            if (all.All(m => m.Active)) return;
+            try { Ccd.Apply(all); } catch (Exception ex) { MessageBox.Show(ex.Message); }
+            KeepDialog.Ask(() => Ccd.Restore(before, beforeMain));
+        });
         menu.Items.Add("-");
         menu.Items.Add("Quit", null, (s, e) => { tray.Visible = false; Application.Exit(); });
         tray.ContextMenuStrip = menu;
@@ -653,11 +1008,15 @@ static class Program
         AttachConsole(-1);
         try
         {
+            int need = args[0] == "--orient" ? 3 : (args[0] == "--only" || args[0] == "--set" || args[0] == "--primary" || args[0] == "--snapshot") ? 2 : 1;
+            if (args.Length < need) { Console.WriteLine("Missing argument. Run with --help for usage."); return 2; }
             var mons = Ccd.List();
             switch (args[0])
             {
                 case "--list":
-                    foreach (var m in mons) Console.WriteLine("{0,-22} {1,-4} {2,-8} {3}", m.Name, m.Active ? "ON" : "off", m.Primary ? "(main)" : "", m.Gdi);
+                    foreach (var m in mons)
+                        Console.WriteLine("{0,-22} {1,-4} {2,-8} {3,-14} {4}", m.Name, m.Active ? "ON" : "off", m.Primary ? "(main)" : "",
+                            m.Gdi, m.Active ? m.Width + "x" + m.Height + " at " + m.X + "," + m.Y + "  " + Ccd.Monitor.OrientationNames[m.Orientation] : "");
                     return 0;
                 case "--all": Ccd.Apply(mons); return 0;
                 case "--only":
@@ -674,16 +1033,26 @@ static class Program
                     if (m == null) { Console.WriteLine("Unknown monitor name."); return 2; }
                     Ccd.SetPrimary(m.Key); return 0;
                 }
+                case "--orient":
+                {
+                    var m = mons.FirstOrDefault(x => x.Name.Equals(args[1], StringComparison.OrdinalIgnoreCase));
+                    if (m == null) { Console.WriteLine("Unknown monitor name."); return 2; }
+                    int o = Array.FindIndex(new[] { "landscape", "portrait", "landscape-flipped", "portrait-flipped" }, n => n.Equals(args[2], StringComparison.OrdinalIgnoreCase));
+                    if (o < 0) { Console.WriteLine("Orientation must be landscape, portrait, landscape-flipped or portrait-flipped."); return 2; }
+                    Ccd.SetOrientation(m.Gdi, o); return 0;
+                }
                 case "--settings":
                     Win.OpenDisplaySettingsOn(Screen.FromPoint(Cursor.Position)); return 0;
                 case "--snapshot":
                 {
-                    var p = new Popup(); p.Reload(Screen.FromPoint(Cursor.Position)); p.CreateControl();
+                    var p = new Popup(); p.Reload(Screen.FromPoint(Cursor.Position));
+                    if (args.Length > 2 && args[2] == "layout") p.ShowLayoutTab();
+                    p.CreateControl();
                     var bmp = new Bitmap(p.Width, p.Height); p.DrawToBitmap(bmp, new Rectangle(0, 0, p.Width, p.Height));
                     bmp.Save(args[1]); return 0;
                 }
             }
-            Console.WriteLine("Usage: --list | --only NAME | --set N1,N2 | --all | --primary NAME | --settings | --snapshot FILE");
+            Console.WriteLine("Usage: --list | --only NAME | --set N1,N2 | --all | --primary NAME | --orient NAME landscape|portrait|landscape-flipped|portrait-flipped | --settings | --snapshot FILE [layout]");
             return 1;
         }
         catch (Exception ex) { Console.WriteLine(ex.Message); return 1; }
