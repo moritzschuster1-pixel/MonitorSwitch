@@ -44,8 +44,8 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /codepage:65001 /target:winexe /optimize `
-            /win32icon:assets/MonitorSwitch.ico /out:dist/MonitorSwitch.exe `
-            /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Core.dll src/MonitorSwitch.cs
+            /win32icon:assets\MonitorSwitch.ico /out:dist\MonitorSwitch.exe `
+            /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Core.dll src\MonitorSwitch.cs
           if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
           $h = (Get-FileHash dist/MonitorSwitch.exe -Algorithm SHA256).Hash.ToLower()
           "$h  MonitorSwitch.exe" | Out-File -Encoding ascii dist/MonitorSwitch.exe.sha256
