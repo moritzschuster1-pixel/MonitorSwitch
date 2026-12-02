@@ -1,3 +1,4 @@
+# Release build for MonitorSwitch.
 # Builds MonitorSwitch.exe on GitHub's servers from the committed source and publishes it as a release,
 # with a SHA-256 checksum and a signed build-provenance attestation, so anyone can verify the download
 # was built from this repository. Runs when src/MonitorSwitch.cs changes on main (one release per version).
