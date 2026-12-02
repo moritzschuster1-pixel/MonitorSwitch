@@ -13,8 +13,8 @@ using System.Windows.Forms;
 
 [assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 [assembly: System.Reflection.AssemblyTitle("Monitors (MonitorSwitch)")]
-[assembly: System.Reflection.AssemblyVersion("1.1.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.1.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.2.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.2.0.0")]
 
 static class Ccd
 {
@@ -150,6 +150,20 @@ static class Ccd
         int r = SetDisplayConfig((uint)arr.Length, arr, 0, null, SDC_APPLY | SDC_TOPOLOGY_SUPPLIED | SDC_ALLOW_PATH_ORDER_CHANGES);
         if (r != 0) r = SetDisplayConfig((uint)arr.Length, arr, 0, null, SDC_APPLY | SDC_USE_SUPPLIED | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE);
         if (r != 0) throw new Exception("Windows refused that monitor setup (error " + r + ").");
+        Persist();
+    }
+
+    // Save the current active setup in Windows' display database, so Windows itself comes back to it
+    // after sleep, reboot or a monitor reconnecting (and shows the sign-in screen on the chosen main display).
+    public static void Persist()
+    {
+        try
+        {
+            Thread.Sleep(300);
+            PATH[] act; MODE[] modes; Query(QDC_ONLY_ACTIVE, out act, out modes);
+            SetDisplayConfig((uint)act.Length, act, (uint)modes.Length, modes, SDC_APPLY | SDC_USE_SUPPLIED | SDC_SAVE_TO_DATABASE | SDC_ALLOW_CHANGES);
+        }
+        catch { }
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -483,7 +497,7 @@ class Popup : Form
         }
         catch (Exception ex) { status = ex.Message; }
         // Even if a step failed half-way, something may have changed: always offer the 15 s revert.
-        if (changed) { Hide(); KeepDialog.Ask(() => Ccd.Restore(before, beforeMainKey)); }
+        if (changed) { Hide(); KeepDialog.Ask(() => Ccd.Restore(before, beforeMainKey), Prefs.SaveCurrent); }
         else Invalidate();
     }
 
@@ -523,13 +537,15 @@ class KeepDialog : Form
     static readonly List<KeepDialog> open = new List<KeepDialog>();
     static System.Windows.Forms.Timer timer;
     static int secondsLeft;
-    static Action revert;
+    static Action revert, keep;
     readonly Label countdown;
 
-    public static void Ask(Action revertAction)
+    public static void Ask(Action revertAction) { Ask(revertAction, null); }
+
+    public static void Ask(Action revertAction, Action keepAction)
     {
         CloseAll();
-        revert = revertAction; secondsLeft = 15;
+        revert = revertAction; keep = keepAction; secondsLeft = 15;
         foreach (var sc in Screen.AllScreens)
         {
             var d = new KeepDialog();
@@ -551,7 +567,7 @@ class KeepDialog : Form
     {
         if (timer != null) { timer.Stop(); timer.Dispose(); timer = null; }
         foreach (var d in open.ToList()) d.Close();
-        open.Clear(); revert = null;
+        open.Clear(); revert = null; keep = null;
     }
 
     KeepDialog()
@@ -563,7 +579,7 @@ class KeepDialog : Form
         var keepBtn = new Button { Text = "Keep changes", Location = new Point(20, 92), Size = new Size(180, 38), FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(76, 194, 255), ForeColor = Color.Black };
         var revertBtn = new Button { Text = "Revert", Location = new Point(220, 92), Size = new Size(180, 38), FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(50, 50, 50), ForeColor = Color.White };
         keepBtn.FlatAppearance.BorderSize = 0; revertBtn.FlatAppearance.BorderSize = 0;
-        keepBtn.Click += (s, e) => CloseAll();
+        keepBtn.Click += (s, e) => { var k = keep; CloseAll(); if (k != null) { try { k(); } catch { } } };
         // Don't let a stray Enter / key-repeat confirm on a screen you can't see: Keep needs a real click,
         // and only after the box has been up for a moment.
         keepBtn.TabStop = false; keepBtn.Enabled = false;
@@ -595,6 +611,7 @@ class ScreenButton : Form
         ScreenName = screenName; onClick = click; onMoved = moved;
         FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; TopMost = true; StartPosition = FormStartPosition.Manual;
         Size = new Size(44, 32); BackColor = Color.FromArgb(44, 44, 44); DoubleBuffered = true; Cursor = Cursors.Hand;
+        MinimizeBox = false; MaximizeBox = false; ControlBox = false;
         using (var gp = RoundRect(new Rectangle(0, 0, Width, Height), 7)) Region = new Region(gp);
         var tip = new ToolTip(); tip.SetToolTip(this, "Monitors - click to switch, drag to move");
         MouseEnter += (s, e) => { hover = true; Invalidate(); };
@@ -623,6 +640,27 @@ class ScreenButton : Form
     protected override bool ShowWithoutActivation { get { return true; } }
 
     public void KeepOnTop() { SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010); }
+
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
+    // Win+D / "minimize all" (also around sleep and sign-in) can minimize the button; put it back.
+    public bool UnminimizeIfNeeded()
+    {
+        if (!IsHandleCreated || !IsIconic(Handle)) return false;
+        ShowWindow(Handle, 4 /*SW_SHOWNOACTIVATE*/);
+        return true;
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        const int WM_SYSCOMMAND = 0x0112, SC_MINIMIZE = 0xF020, SC_MAXIMIZE = 0xF030;
+        if (m.Msg == WM_SYSCOMMAND)
+        {
+            int cmd = m.WParam.ToInt32() & 0xFFF0;
+            if (cmd == SC_MINIMIZE || cmd == SC_MAXIMIZE) return;
+        }
+        base.WndProc(ref m);
+    }
 
     protected override void OnPaint(PaintEventArgs e)
     {
@@ -681,6 +719,8 @@ class ScreenButtons
     }
 
 
+    public void ForceRebuild() { layoutSig = ""; }
+
     static string Sig() { return string.Join(";", Screen.AllScreens.Select(s => s.DeviceName + s.Bounds + s.WorkingArea)); }
 
     void Tick()
@@ -698,7 +738,12 @@ class ScreenButtons
                 var bd = sc.Bounds;
                 bool fullscreen = fg != IntPtr.Zero && !shell && fr.L <= bd.Left && fr.T <= bd.Top && fr.R >= bd.Right && fr.B >= bd.Bottom;
                 if (fullscreen) { if (b.Visible) b.Hide(); }
-                else { if (!b.Visible) b.Show(); b.KeepOnTop(); }
+                else
+                {
+                    if (!b.Visible) b.Show();
+                    if (b.UnminimizeIfNeeded() || b.Size != new Size(44, 32)) { b.Size = new Size(44, 32); Place(b, sc); }
+                    b.KeepOnTop();
+                }
             }
         }
         catch { }
@@ -763,7 +808,7 @@ class HotkeyWindow : NativeWindow
 // Startup + Start menu shortcuts, and an entry in Settings > Apps (HKCU only).
 static class Installer
 {
-    public const string Version = "1.1.0";
+    public const string Version = "1.2.0";
     const string AppName = "Monitors (MonitorSwitch)";
     const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\MonitorSwitch";
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool DeleteFile(string path);
@@ -777,7 +822,7 @@ static class Installer
             return System.IO.Path.Combine(root, "MonitorSwitch");
         }
     }
-    static readonly string[] OurFiles = { "MonitorSwitch.exe", "positions.txt", "MonitorSwitch.ico" };
+    static readonly string[] OurFiles = { "MonitorSwitch.exe", "positions.txt", "MonitorSwitch.ico", "prefs.txt", "error.log" };
     public static string Exe { get { return System.IO.Path.Combine(Dir, "MonitorSwitch.exe"); } }
     static string Self { get { return System.IO.Path.GetFullPath(Application.ExecutablePath); } }
     public static bool RunningInstalled { get { return string.Equals(Self, System.IO.Path.GetFullPath(Exe), StringComparison.OrdinalIgnoreCase); } }
@@ -918,6 +963,82 @@ static class Installer
     }
 }
 
+// Remembers the last setup you confirmed with "Keep changes", and puts it back if Windows changes it
+// while the PC sleeps / is locked (Windows often reshuffles monitors on wake).
+static class Prefs
+{
+    public static bool RestoreAfterSleep = true;
+    public static List<string> On = new List<string>();
+    public static string Main;
+    static string FilePath { get { return System.IO.Path.Combine(Installer.Dir, "prefs.txt"); } }
+
+    public static void Load()
+    {
+        try
+        {
+            if (!System.IO.File.Exists(FilePath)) return;
+            foreach (var line in System.IO.File.ReadAllLines(FilePath).Take(32))
+            {
+                int i = line.IndexOf('='); if (i <= 0) continue;
+                string k = line.Substring(0, i), v = line.Substring(i + 1);
+                if (k == "restore") RestoreAfterSleep = v != "0";
+                else if (k == "main") Main = v.Length > 0 ? v : null;
+                else if (k == "on") On = v.Split('\t').Where(x => x.Length > 0).ToList();
+            }
+        }
+        catch { }
+    }
+
+    public static void Save()
+    {
+        try
+        {
+            System.IO.Directory.CreateDirectory(Installer.Dir);
+            System.IO.File.WriteAllLines(FilePath, new[] { "restore=" + (RestoreAfterSleep ? "1" : "0"), "main=" + (Main ?? ""), "on=" + string.Join("\t", On) });
+        }
+        catch { }
+    }
+
+    public static void SaveCurrent()
+    {
+        var l = Ccd.List();
+        On = l.Where(m => m.Active).Select(m => m.Name).ToList();
+        var p = l.FirstOrDefault(m => m.Primary); Main = p != null ? p.Name : null;
+        Save();
+    }
+
+    // Returns true if it changed anything.
+    public static bool ApplyIfDrifted()
+    {
+        if (!RestoreAfterSleep || On.Count == 0) return false;
+        var l = Ccd.List();
+        var want = l.Where(m => On.Contains(m.Name)).ToList();
+        if (want.Count == 0) return false;                       // none of your monitors are connected: leave it alone
+        bool sameSet = l.Where(m => m.Active).Select(m => m.Name).OrderBy(x => x).SequenceEqual(want.Select(m => m.Name).OrderBy(x => x));
+        var pm = l.FirstOrDefault(m => m.Primary);
+        bool mainOk = Main == null || !want.Any(m => m.Name == Main) || (pm != null && pm.Name == Main);
+        if (sameSet && mainOk) return false;
+        if (!sameSet) { Ccd.Apply(want); Thread.Sleep(1500); l = Ccd.List(); }
+        var mm = l.FirstOrDefault(m => m.Name == Main && m.Active);
+        if (mm != null && !mm.Primary && l.Count(m => m.Active) > 1) Ccd.SetPrimary(mm.Key);
+        return true;
+    }
+}
+
+static class Log
+{
+    public static void Write(Exception ex)
+    {
+        try
+        {
+            string f = System.IO.Path.Combine(Installer.Dir, "error.log");
+            if (System.IO.File.Exists(f) && new System.IO.FileInfo(f).Length > 200000) System.IO.File.Delete(f);
+            System.IO.File.AppendAllText(f, DateTime.Now.ToString("s") + "  " + (ex != null ? ex.ToString() : "unknown error") + Environment.NewLine);
+        }
+        catch { }
+    }
+}
+
 static class Program
 {
     [DllImport("kernel32.dll")] static extern bool AttachConsole(int pid);
@@ -948,6 +1069,14 @@ static class Program
         try { SetDefaultDllDirectories(0x800 /*LOAD_LIBRARY_SEARCH_SYSTEM32*/); } catch { }
         SetProcessDPIAware();
         Application.EnableVisualStyles();
+        // Never die silently: log UI-thread errors and keep running; if a background thread crashes, restart.
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+        Application.ThreadException += (s, e) => Log.Write(e.Exception);
+        AppDomain.CurrentDomain.UnhandledException += (s, e) =>
+        {
+            Log.Write(e.ExceptionObject as Exception);
+            try { if (Installer.RunningInstalled) Process.Start(new ProcessStartInfo(Installer.Exe, "--background --restarted") { UseShellExecute = false }); } catch { }
+        };
         if (args.Length > 0 && args[0] == "--install") { try { Installer.Install(); return 0; } catch { return 1; } }
         if (args.Length > 0 && args[0] == "--uninstall") return Installer.Uninstall(false);
         if (args.Length > 0 && args[0] == "--uninstall-quiet") return Installer.Uninstall(true);
@@ -956,6 +1085,11 @@ static class Program
         if (args.Length == 0 && !Installer.RunningInstalled) return Installer.Prompt();
 
         bool fresh; var mutex = new Mutex(true, MutexName, out fresh);
+        if (!fresh && args.Contains("--restarted"))
+        {
+            // Restarting after a crash: wait for the old instance to finish dying.
+            try { fresh = mutex.WaitOne(10000); } catch (AbandonedMutexException) { fresh = true; }
+        }
         if (!fresh)
         {
             // Already running: ask it to pop up on the screen under the mouse.
@@ -990,13 +1124,38 @@ static class Program
             catch (Exception ex) { MessageBox.Show(ex.Message); return; }
             if (all.All(m => m.Active)) return;
             try { Ccd.Apply(all); } catch (Exception ex) { MessageBox.Show(ex.Message); }
-            KeepDialog.Ask(() => Ccd.Restore(before, beforeMain));
+            KeepDialog.Ask(() => Ccd.Restore(before, beforeMain), Prefs.SaveCurrent);
         });
+        Prefs.Load();
+        var restoreItem = new ToolStripMenuItem("Restore my setup after sleep") { Checked = Prefs.RestoreAfterSleep, CheckOnClick = true };
+        restoreItem.CheckedChanged += (s, e) => { Prefs.RestoreAfterSleep = restoreItem.Checked; Prefs.Save(); };
+        menu.Items.Add(restoreItem);
         menu.Items.Add("-");
         menu.Items.Add("Quit", null, (s, e) => { tray.Visible = false; Application.Exit(); });
         tray.ContextMenuStrip = menu;
 
         var screenButtons = new ScreenButtons(show);
+
+        // After sleep, unlock or sign-in: put your confirmed setup back if Windows changed it, and rebuild the buttons.
+        Action restoreSoon = () =>
+        {
+            var t = new System.Windows.Forms.Timer { Interval = 4000 };
+            t.Tick += (s, e) =>
+            {
+                t.Stop(); t.Dispose();
+                try { Prefs.ApplyIfDrifted(); } catch (Exception ex) { Log.Write(ex); }
+                screenButtons.ForceRebuild();
+            };
+            t.Start();
+        };
+        Microsoft.Win32.SystemEvents.PowerModeChanged += (s, e) => { if (e.Mode == Microsoft.Win32.PowerModes.Resume) popup.BeginInvoke(restoreSoon); };
+        Microsoft.Win32.SystemEvents.SessionSwitch += (s, e) =>
+        {
+            if (e.Reason == Microsoft.Win32.SessionSwitchReason.SessionUnlock || e.Reason == Microsoft.Win32.SessionSwitchReason.SessionLogon ||
+                e.Reason == Microsoft.Win32.SessionSwitchReason.ConsoleConnect)
+                popup.BeginInvoke(restoreSoon);
+        };
+        if (args.Contains("--background")) restoreSoon();   // started with Windows
         if (args.Length == 0) show(); // launched by hand / taskbar: open right away
         Application.Run();
         GC.KeepAlive(mutex); GC.KeepAlive(hk); GC.KeepAlive(screenButtons);
