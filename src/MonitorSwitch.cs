@@ -1,6 +1,6 @@
 // MonitorSwitch - turn monitors on/off and pick the main display from any screen.
 // Open it: the button on every screen's taskbar, Win+Ctrl+M, the tray icon, or the Start menu.
-// CLI: --list | --group NAME | --only NAME | --set NAME1,NAME2 | --all | --primary NAME | --orient NAME ORIENTATION | --settings | --snapshot FILE.png [settings|open] [light]
+// CLI: --list | --group NAME | --only NAME | --set NAME1,NAME2 | --all | --primary NAME | --orient NAME ORIENTATION | --settings | --snapshot FILE.png [settings|open|group] [light]
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -366,8 +366,10 @@ static class Changes
     static void SaveQuiet() { try { Prefs.SaveCurrent(); } catch (Exception ex) { Log.Write(ex); } }
 }
 
-// The one panel. Page 0: arrangement map, a card per screen (click a card to open its settings in place),
-// groups, quick actions. Page 1: settings. Everything is drawn here in one style; choices open as themed menus.
+// The one panel. Page 0: arrangement map, a card per screen (click a card to open its settings in place), groups,
+// quick actions. Page 1: settings. Page 2: group editor. Everything is drawn here in one style; choices open as themed menus.
+// Two ways of working, picked in Settings: with an Apply button (changes are ticked first and applied together; the default)
+// or instantly (every click applies at once).
 class Popup : Form
 {
     const int W = 400, Pad = 16, CardH = 60, RowH = 38, MapH = 100, CtlX = 132;
@@ -377,30 +379,74 @@ class Popup : Form
     static int DetailsH { get { return 10 + 5 * RowH + 8; } }
 
     List<Ccd.Monitor> mons = new List<Ccd.Monitor>();
-    int page;                 // 0 = screens, 1 = settings
+    int page;                 // 0 = screens, 1 = settings, 2 = group editor
     string expanded;          // key of the screen whose card is open
     string here;              // key of the screen the panel is on
     Screen screen;
     string status = "";
     bool busy, menuOpen, anchorTop;
     int anchorY;
-    int[] curMode; List<int[]> modes = new List<int[]>(); int hdr;   // details of the open card
+    int[] curMode; List<int[]> modes = new List<int[]>(); int hdr;   // live details of the open card
     readonly List<Hit> hits = new List<Hit>();
     Point mouse = new Point(-1, -1);
 
-    class Hit { public Rectangle R; public Action Do, RightDo; }
+    // Staged changes (Apply-button mode), by monitor key.
+    readonly Dictionary<string, bool> pOn = new Dictionary<string, bool>();
+    readonly Dictionary<string, int> pRot = new Dictionary<string, int>();
+    readonly Dictionary<string, int[]> pMode = new Dictionary<string, int[]>();
+    readonly Dictionary<string, bool> pHdr = new Dictionary<string, bool>();
+    string pMain;
+
+    // Group editor.
+    readonly TextBox nameBox;
+    string editOriginal;                                   // name of the group being edited, null for a new one
+    List<string> editOn = new List<string>(); string editMain;
+    Rectangle zoneOut, zoneIn;
+    string dragName; Point dragStart; bool dragging;
+
+    class Hit { public Rectangle R; public Action Do, RightDo; public string Drag; }
+
+    static bool Staged { get { return Prefs.ApplyButton; } }
 
     public Popup()
     {
         FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; TopMost = true; StartPosition = FormStartPosition.Manual;
         BackColor = Theme.Bg; DoubleBuffered = true; Width = W; KeyPreview = true;
-        Theme.Changed += () => { BackColor = Theme.Bg; Invalidate(); };
+        nameBox = new TextBox { BorderStyle = BorderStyle.None, Font = new Font("Segoe UI", 11f), MaxLength = 40, Visible = false };
+        Controls.Add(nameBox);
+        nameBox.GotFocus += (s, e) => Invalidate(); nameBox.LostFocus += (s, e) => Invalidate();
+        Theme.Changed += () => { BackColor = Theme.Bg; StyleNameBox(); Invalidate(); };
         Deactivate += (s, e) => { if (!busy && !menuOpen) Hide(); };
-        KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape) { if (page == 1) GoTo(0); else Hide(); } };
-        MouseMove += (s, e) => { mouse = e.Location; Invalidate(); };
+        KeyDown += (s, e) =>
+        {
+            if (e.KeyCode == Keys.Escape) { e.Handled = true; if (page != 0) GoTo(0); else Hide(); }
+            else if (e.KeyCode == Keys.Enter && page == 2) { e.Handled = true; e.SuppressKeyPress = true; SaveEditedGroup(); }
+        };
+        MouseDown += (s, e) =>
+        {
+            if (e.Button != MouseButtons.Left) return;
+            var h = hits.LastOrDefault(x => x.Drag != null && x.R.Contains(e.Location));
+            dragName = h != null ? h.Drag : null; dragStart = e.Location; dragging = false;
+        };
+        MouseMove += (s, e) =>
+        {
+            mouse = e.Location;
+            if (dragName != null && !dragging && (Math.Abs(e.X - dragStart.X) > 5 || Math.Abs(e.Y - dragStart.Y) > 5)) dragging = true;
+            Invalidate();
+        };
+        MouseUp += (s, e) =>
+        {
+            if (dragging)
+            {
+                if (zoneIn.Contains(e.Location)) AddToGroup(dragName);
+                else if (zoneOut.Contains(e.Location)) RemoveFromGroup(dragName);
+            }
+            dragging = false; dragName = null; Invalidate();
+        };
         MouseLeave += (s, e) => { mouse = new Point(-1, -1); Invalidate(); };
         MouseClick += (s, e) =>
         {
+            if (dragging) return;   // WinForms raises the click before MouseUp; a drag is not a click
             var h = hits.LastOrDefault(x => x.R.Contains(e.Location)); if (h == null) return;
             if (e.Button == MouseButtons.Right) { if (h.RightDo != null) h.RightDo(); }
             else if (h.Do != null) h.Do();
@@ -414,7 +460,7 @@ class Popup : Form
     public bool ShowsScreen(string gdi)
     {
         var m = mons.FirstOrDefault(x => x.Key == expanded);
-        return Visible && m != null && gdi != null && gdi.Equals(m.Gdi, StringComparison.OrdinalIgnoreCase);
+        return Visible && page == 0 && m != null && gdi != null && gdi.Equals(m.Gdi, StringComparison.OrdinalIgnoreCase);
     }
 
     // Open on the screen under the mouse. expandGdi: open that screen's card straight away (taskbar arrow).
@@ -442,6 +488,7 @@ class Popup : Form
         try { mons = Ccd.List(); } catch (Exception ex) { mons = new List<Ccd.Monitor>(); status = ex.Message; }
         var h = mons.FirstOrDefault(m => m.Gdi != null && m.Gdi.Equals(on.DeviceName, StringComparison.OrdinalIgnoreCase)); here = h != null ? h.Key : null;
         if (expanded != null && !mons.Any(m => m.Key == expanded && m.Active)) expanded = null;
+        TidyPending();
         LoadDetails();
         Measure();
         Invalidate();
@@ -455,7 +502,11 @@ class Popup : Form
         try { curMode = Ccd.CurrentMode(m.Gdi); modes = Ccd.Modes(m.Gdi); hdr = Ccd.HdrState(m); } catch { }
     }
 
-    void Measure() { Height = DoLayout(null); }
+    void Measure()
+    {
+        Height = DoLayout(null);
+        nameBox.Visible = page == 2;
+    }
 
     // Keep the edge nearest the mouse where it was, so opening a card grows the panel away from the taskbar.
     void Reposition()
@@ -466,7 +517,7 @@ class Popup : Form
         Left = Math.Max(wa.Left + 8, Math.Min(Left, wa.Right - Width - 8));
     }
 
-    void GoTo(int p) { page = p; status = ""; Measure(); Reposition(); Invalidate(); }
+    void GoTo(int p) { page = p; status = ""; Measure(); Reposition(); Invalidate(); if (p == 2) { nameBox.Focus(); nameBox.SelectAll(); } else Focus(); }
 
     void Expand(string key)
     {
@@ -474,9 +525,31 @@ class Popup : Form
         status = ""; LoadDetails(); Measure(); Reposition(); Invalidate();
     }
 
+    void Relayout() { Measure(); Reposition(); Invalidate(); }
+
+    // ---------- staged values ----------
+
+    bool Want(Ccd.Monitor m) { bool v; return pOn.TryGetValue(m.Key, out v) ? v : m.Active; }
+    string WantMain() { return pMain ?? MainKey(); }
+    int WantRot(Ccd.Monitor m) { int v; return pRot.TryGetValue(m.Key, out v) ? v : m.Orientation; }
+    int[] WantMode(Ccd.Monitor m) { int[] v; return pMode.TryGetValue(m.Key, out v) ? v : (m.Key == expanded ? curMode : null); }
+    int WantHdr(Ccd.Monitor m) { bool v; return hdr == 0 ? 0 : pHdr.TryGetValue(m.Key, out v) ? (v ? 2 : 1) : hdr; }
+    bool HasPending { get { return pOn.Count + pRot.Count + pMode.Count + pHdr.Count > 0 || pMain != null; } }
+
+    void ClearPending() { pOn.Clear(); pRot.Clear(); pMode.Clear(); pHdr.Clear(); pMain = null; }
+
+    // Drop staged values that match what Windows has now (or that no longer make sense).
+    void TidyPending()
+    {
+        foreach (var k in pOn.Keys.ToList()) { var m = mons.FirstOrDefault(x => x.Key == k); if (m == null || m.Active == pOn[k]) pOn.Remove(k); }
+        foreach (var k in pRot.Keys.ToList()) { var m = mons.FirstOrDefault(x => x.Key == k); if (m == null || !m.Active || m.Orientation == pRot[k]) pRot.Remove(k); }
+        foreach (var k in pMode.Keys.Concat(pHdr.Keys).ToList()) { var m = mons.FirstOrDefault(x => x.Key == k); if (m == null || !m.Active) { pMode.Remove(k); pHdr.Remove(k); } }
+        if (pMain != null) { var m = mons.FirstOrDefault(x => x.Key == pMain); if (m == null || m.Primary || !Want(m)) pMain = null; }
+    }
+
     // ---------- doing things ----------
 
-    // Apply one change, then show the new state in place (or hand over to the 15 s box if that's switched on).
+    // Apply one change (or a set of them), then show the new state in place (or hand over to the 15 s box if that's on).
     void Do(Action change, Action revert)
     {
         busy = true; status = "";
@@ -494,7 +567,7 @@ class Popup : Form
             if (!Visible) { busy = false; return; }
             var same = Screen.AllScreens.FirstOrDefault(x => screen != null && x.DeviceName == screen.DeviceName);
             if (same == null) { busy = false; ShowOnCursorScreen(); return; }   // the panel's own screen was switched off
-            string keep = status; Reload(same); status = keep; Measure(); Reposition(); Invalidate();
+            string keep = status; Reload(same); status = keep; Relayout();
             Activate(); busy = false;
         };
         t.Start();
@@ -503,8 +576,64 @@ class Popup : Form
     List<Ccd.Monitor> Active() { return mons.Where(m => m.Active).ToList(); }
     string MainKey() { var p = mons.FirstOrDefault(m => m.Primary); return p != null ? p.Key : null; }
 
+    // Puts every staged change into effect: screens on/off, then rotation, resolution/refresh, HDR, then the main display.
+    void ApplyPending()
+    {
+        if (!HasPending) return;
+        var before = Active(); string mk = MainKey();
+        var undo = new List<Action>();
+        var wantOn = mons.Where(Want).ToList();
+        var on = new Dictionary<string, bool>(pOn); var rot = new Dictionary<string, int>(pRot);
+        var mode = new Dictionary<string, int[]>(pMode); var hd = new Dictionary<string, bool>(pHdr); string main = pMain;
+        ClearPending();
+        Do(() =>
+        {
+            if (wantOn.Count == 0) throw new Exception("At least one screen has to stay on.");
+            if (on.Count > 0) { Ccd.Apply(wantOn); Thread.Sleep(1500); }
+            var now = Ccd.List();
+            Func<string, Ccd.Monitor> live = k => now.FirstOrDefault(x => x.Key == k && x.Active && x.Gdi != null);
+            foreach (var kv in rot)
+            {
+                var m = live(kv.Key); if (m == null) continue;
+                string g = m.Gdi; int prev = m.Orientation; Ccd.SetOrientation(g, kv.Value);
+                undo.Add(() => { try { Ccd.SetOrientation(g, prev); } catch { } });
+            }
+            foreach (var kv in mode)
+            {
+                var m = live(kv.Key); if (m == null) continue;
+                string g = m.Gdi; var prev = Ccd.CurrentMode(g); Ccd.SetMode(g, kv.Value[0], kv.Value[1], kv.Value[2]);
+                if (prev != null) undo.Add(() => { try { Ccd.SetMode(g, prev[0], prev[1], prev[2]); } catch { } });
+            }
+            foreach (var kv in hd)
+            {
+                var m = live(kv.Key); if (m == null) continue;
+                bool prev = Ccd.HdrState(m) == 2; var mm = m; Ccd.SetHdr(m, kv.Value);
+                undo.Add(() => { try { Ccd.SetHdr(mm, prev); } catch { } });
+            }
+            if (main != null && wantOn.Count > 1)
+            {
+                Thread.Sleep(300);
+                var pm = Ccd.List().FirstOrDefault(x => x.Key == main && x.Active);
+                if (pm != null && !pm.Primary) Ccd.SetPrimary(pm.Key);
+            }
+        }, () =>
+        {
+            for (int i = undo.Count - 1; i >= 0; i--) undo[i]();
+            Ccd.Restore(before, mk);
+        });
+    }
+
     void ToggleScreen(Ccd.Monitor m)
     {
+        if (Staged)
+        {
+            bool v = !Want(m);
+            if (!v && mons.Count(Want) <= 1) { status = "At least one screen has to stay on."; Invalidate(); return; }
+            if (v == m.Active) pOn.Remove(m.Key); else pOn[m.Key] = v;
+            if (!v && expanded == m.Key) expanded = null;
+            if (!v && WantMain() == m.Key) pMain = null;
+            status = ""; LoadDetails(); Relayout(); return;
+        }
         var before = Active(); string mk = MainKey();
         var want = m.Active ? before.Where(x => x.Key != m.Key).ToList() : before.Concat(new[] { m }).ToList();
         if (want.Count == 0) { status = "At least one screen has to stay on."; Invalidate(); return; }
@@ -512,9 +641,15 @@ class Popup : Form
         Do(() => Ccd.Apply(want), () => Ccd.Restore(before, mk));
     }
 
-    void Only(Ccd.Monitor m)
+    void SetOnly(Ccd.Monitor m)
     {
         if (m == null) { status = "Can't tell which screen this is."; Invalidate(); return; }
+        if (Staged)
+        {
+            foreach (var x in mons) { if ((x.Key == m.Key) == x.Active) pOn.Remove(x.Key); else pOn[x.Key] = x.Key == m.Key; }
+            pMain = m.Primary ? null : m.Key; if (expanded != m.Key) expanded = null;
+            status = ""; Relayout(); return;
+        }
         var before = Active(); string mk = MainKey();
         if (before.Count == 1 && before[0].Key == m.Key) return;
         Do(() => Ccd.Apply(new[] { m }), () => Ccd.Restore(before, mk));
@@ -522,6 +657,7 @@ class Popup : Form
 
     void AllOn()
     {
+        if (Staged) { foreach (var x in mons) { if (x.Active) pOn.Remove(x.Key); else pOn[x.Key] = true; } status = ""; Relayout(); return; }
         var before = Active(); string mk = MainKey();
         if (mons.All(m => m.Active)) return;
         Do(() => Ccd.Apply(mons), () => Ccd.Restore(before, mk));
@@ -529,76 +665,137 @@ class Popup : Form
 
     void MakeMain(Ccd.Monitor m)
     {
-        if (m.Primary) { status = "To change the main display, switch it on for another screen."; Invalidate(); return; }
+        if (WantMain() == m.Key) { status = "To change the main display, switch it on for another screen."; Invalidate(); return; }
+        if (Staged) { pMain = m.Primary ? null : m.Key; status = ""; Invalidate(); return; }
         string prev = MainKey(); string key = m.Key;
         Do(() => Ccd.SetPrimary(key), () => { if (prev != null) try { Ccd.SetPrimary(prev); } catch { } });
     }
 
     void Rotate(Ccd.Monitor m, int o)
     {
+        if (Staged) { if (o == m.Orientation) pRot.Remove(m.Key); else pRot[m.Key] = o; Invalidate(); return; }
         if (m.Orientation == o) return;
         string g = m.Gdi; int prev = m.Orientation;
         Do(() => { if (Ccd.SetOrientation(g, o)) status = "Windows will finish rotating this screen after a restart."; },
            () => { try { Ccd.SetOrientation(g, prev); } catch { } });
     }
 
-    void PickResolution(Ccd.Monitor m, Rectangle r)
+    void SetMode(Ccd.Monitor m, int w, int h, int hz)
     {
         if (curMode == null) return;
-        var sizes = modes.Select(x => new Size(x[0], x[1])).Distinct().OrderByDescending(x => x.Width * x.Height).ThenByDescending(x => x.Width).ToList();
-        int ow = curMode[0], oh = curMode[1], ohz = curMode[2]; string g = m.Gdi;
-        ShowMenu(r, sizes.Select(x => x.Width + " × " + x.Height).ToList(), sizes.FindIndex(x => x.Width == ow && x.Height == oh), i =>
+        if (Staged)
         {
-            var pick = sizes[i]; if (pick.Width == ow && pick.Height == oh) return;
+            if (w == curMode[0] && h == curMode[1] && hz == curMode[2]) pMode.Remove(m.Key); else pMode[m.Key] = new[] { w, h, hz };
+            Invalidate(); return;
+        }
+        int ow = curMode[0], oh = curMode[1], ohz = curMode[2]; string g = m.Gdi;
+        Do(() => Ccd.SetMode(g, w, h, hz), () => { try { Ccd.SetMode(g, ow, oh, ohz); } catch { } });
+    }
+
+    void PickResolution(Ccd.Monitor m, Rectangle r)
+    {
+        var cm = WantMode(m); if (cm == null) return;
+        var sizes = modes.Select(x => new Size(x[0], x[1])).Distinct().OrderByDescending(x => x.Width * x.Height).ThenByDescending(x => x.Width).ToList();
+        ShowMenu(r, sizes.Select(x => x.Width + " × " + x.Height).ToList(), sizes.FindIndex(x => x.Width == cm[0] && x.Height == cm[1]), i =>
+        {
+            var pick = sizes[i]; if (pick.Width == cm[0] && pick.Height == cm[1]) return;
             var hzs = modes.Where(x => x[0] == pick.Width && x[1] == pick.Height).Select(x => x[2]).ToList();
-            int hz = hzs.Contains(ohz) ? ohz : hzs.DefaultIfEmpty(0).Max();
-            Do(() => Ccd.SetMode(g, pick.Width, pick.Height, hz), () => { try { Ccd.SetMode(g, ow, oh, ohz); } catch { } });
+            SetMode(m, pick.Width, pick.Height, hzs.Contains(cm[2]) ? cm[2] : hzs.DefaultIfEmpty(0).Max());
         });
     }
 
     void PickRefresh(Ccd.Monitor m, Rectangle r)
     {
-        if (curMode == null) return;
-        int ow = curMode[0], oh = curMode[1], ohz = curMode[2]; string g = m.Gdi;
-        var rates = modes.Where(x => x[0] == ow && x[1] == oh).Select(x => x[2]).Distinct().OrderByDescending(x => x).ToList();
-        ShowMenu(r, rates.Select(x => x + " Hz").ToList(), rates.IndexOf(ohz), i =>
-        {
-            int hz = rates[i]; if (hz == ohz) return;
-            Do(() => Ccd.SetMode(g, ow, oh, hz), () => { try { Ccd.SetMode(g, ow, oh, ohz); } catch { } });
-        });
+        var cm = WantMode(m); if (cm == null) return;
+        var rates = modes.Where(x => x[0] == cm[0] && x[1] == cm[1]).Select(x => x[2]).Distinct().OrderByDescending(x => x).ToList();
+        ShowMenu(r, rates.Select(x => x + " Hz").ToList(), rates.IndexOf(cm[2]), i => { if (rates[i] != cm[2]) SetMode(m, cm[0], cm[1], rates[i]); });
     }
 
     void ToggleHdr(Ccd.Monitor m)
     {
-        bool on = hdr == 2; var mm = m;
-        Do(() => Ccd.SetHdr(mm, !on), () => { try { Ccd.SetHdr(mm, on); } catch { } });
+        bool want = WantHdr(m) != 2;
+        if (Staged) { if (want == (hdr == 2)) pHdr.Remove(m.Key); else pHdr[m.Key] = want; Invalidate(); return; }
+        var mm = m; bool was = hdr == 2;
+        Do(() => Ccd.SetHdr(mm, want), () => { try { Ccd.SetHdr(mm, was); } catch { } });
     }
 
-    void ApplyGroup(Groups.Group grp)
+    void UseGroup(Groups.Group grp)
     {
+        if (Staged)
+        {
+            var want = mons.Where(m => grp.On.Contains(m.Name)).ToList();
+            if (want.Count == 0) { status = "None of the screens in \"" + grp.Name + "\" are connected."; Invalidate(); return; }
+            foreach (var x in mons) { bool v = grp.On.Contains(x.Name); if (v == x.Active) pOn.Remove(x.Key); else pOn[x.Key] = v; }
+            var mm = want.FirstOrDefault(x => x.Name == grp.Main);
+            pMain = mm != null && !mm.Primary && want.Count > 1 ? mm.Key : null;
+            if (expanded != null && !want.Any(x => x.Key == expanded)) expanded = null;
+            status = ""; LoadDetails(); Relayout(); return;
+        }
         if (Groups.Matches(grp, mons)) return;
         Action revert = null;
         Do(() => { revert = Groups.Apply(grp); }, () => { if (revert != null) revert(); });
     }
 
-    void SaveGroup()
+    bool GroupIsWanted(Groups.Group grp)
     {
-        var on = Active().Select(m => m.Name).ToList();
-        var pm = mons.FirstOrDefault(m => m.Primary);
-        string mainName = pm != null && pm.Active ? pm.Name : null;
-        Hide();
-        string name = NameDialog.Ask("Save as group", string.Join(" + ", on) + (mainName != null && on.Count > 1 ? "   ·   main: " + mainName : ""), screen);
-        if (!string.IsNullOrWhiteSpace(name)) Groups.Save(name, on, mainName);
-        ShowOnCursorScreen();
+        var on = mons.Where(Want).Select(m => m.Name).OrderBy(x => x).ToList();
+        if (!on.SequenceEqual(grp.On.OrderBy(x => x))) return false;
+        var mm = mons.FirstOrDefault(m => m.Key == WantMain());
+        return grp.Main == null || grp.On.Count < 2 || (mm != null && mm.Name == grp.Main);
     }
 
-    void DeleteGroup(Groups.Group grp)
+    void GroupMenu(Groups.Group grp)
     {
-        ShowMenu(new Rectangle(mouse.X, mouse.Y, 1, 1), new List<string> { "Delete \"" + grp.Name + "\"" }, -1, i =>
+        ShowMenu(new Rectangle(mouse.X, mouse.Y, 1, 1), new List<string> { "Edit \"" + grp.Name + "\"", "Delete" }, -1, i =>
         {
-            Groups.Remove(grp.Name); Measure(); Reposition(); Invalidate();
+            if (i == 0) EditGroup(grp);
+            else { Groups.Remove(grp.Name); Relayout(); }
         });
     }
+
+    // ---------- group editor ----------
+
+    void EditGroup(Groups.Group grp)
+    {
+        editOriginal = grp != null ? grp.Name : null;
+        if (grp != null) { editOn = grp.On.ToList(); editMain = grp.Main; nameBox.Text = grp.Name; }
+        else
+        {
+            // a new group starts with the screens that are ticked on now
+            editOn = mons.Where(Want).Select(m => m.Name).ToList();
+            var mm = mons.FirstOrDefault(m => m.Key == WantMain()); editMain = mm != null && editOn.Contains(mm.Name) ? mm.Name : editOn.FirstOrDefault();
+            nameBox.Text = "";
+        }
+        StyleNameBox();
+        GoTo(2);
+    }
+
+    void StyleNameBox() { nameBox.BackColor = Theme.Sunken; nameBox.ForeColor = Theme.TextC; }
+
+    void AddToGroup(string name)
+    {
+        if (name == null || editOn.Contains(name)) return;
+        editOn.Add(name); if (editMain == null) editMain = name;
+        status = ""; Relayout();
+    }
+
+    void RemoveFromGroup(string name)
+    {
+        if (name == null || !editOn.Remove(name)) return;
+        if (editMain == name) editMain = editOn.FirstOrDefault();
+        Relayout();
+    }
+
+    void SaveEditedGroup()
+    {
+        string name = nameBox.Text.Trim();
+        if (name.Length == 0) { status = "Give the group a name."; Relayout(); nameBox.Focus(); return; }
+        if (editOn.Count == 0) { status = "Drag at least one screen into the group."; Relayout(); return; }
+        Groups.Save(name, editOn, editOn.Count > 1 ? editMain : editOn[0], editOriginal);
+        GoTo(0);
+    }
+
+    // ---------- menus ----------
 
     // A themed drop-down list under r (client coordinates).
     void ShowMenu(Rectangle r, List<string> items, int selected, Action<int> pick)
@@ -637,10 +834,11 @@ class Popup : Form
         hits.Clear();
         int y = Pad;
         if (page == 1) return LayoutSettings(g, y);
+        if (page == 2) return LayoutGroupEditor(g, y);
 
         y = Header(g, y, "Monitors", false);
 
-        // arrangement map
+        // arrangement map (what Windows has now)
         var act = mons.Where(m => m.Active && m.Width > 0).ToList();
         var map = new Rectangle(Pad, y, W - Pad * 2, MapH);
         Fill(g, map, Theme.Sunken, 8);
@@ -667,31 +865,38 @@ class Popup : Form
         y += MapH + 18;
 
         // screens
-        Section(g, "SCREENS", y); y += 22;
+        Section(g, Staged ? "SCREENS  ·  tick what you want, then Apply" : "SCREENS", y); y += 22;
         foreach (var m in mons) y = Card(g, m, y) + 8;
         y += 8;
 
         // groups
         Section(g, "GROUPS", y);
-        var add = new Rectangle(W - Pad - 120, y - 4, 120, 22);
-        LinkText(g, add, "+ Save current", SaveGroup);
-        y += 24;
+        if (g != null && Groups.All.Count > 0)
+            TextRenderer.DrawText(g, "right-click to edit or delete", FSub, new Rectangle(Pad, y - 1, W - Pad * 2, 16), Theme.Dim, TextFormatFlags.Right);
+        y += 22;
         if (Groups.All.Count == 0)
         {
-            if (g != null) TextRenderer.DrawText(g, "Save the screens you have on now as a group, then switch back to it in one click. Right-click a group to delete it.",
+            if (g != null) TextRenderer.DrawText(g, "Make named groups of screens, like \"Gaming\" or \"Work\", and switch between them in one click.",
                 FSub, new Rectangle(Pad, y, W - Pad * 2, 34), Theme.Dim, TextFormatFlags.WordBreak);
             y += 38;
         }
-        else
         {
             int x = Pad, rowY = y, h = 30, maxR = W - Pad;
-            foreach (var gr in Groups.All)
+            var names = Groups.All.Select(gr => gr.Name).ToList();
+            for (int i = 0; i <= names.Count; i++)
             {
-                int w = Math.Min(W - Pad * 2, TextRenderer.MeasureText(gr.Name, FBtn).Width + 28);
+                bool isNew = i == names.Count;
+                string text = isNew ? "+ New group" : names[i];
+                int w = Math.Min(W - Pad * 2, TextRenderer.MeasureText(text, FBtn).Width + 28);
                 if (x + w > maxR) { x = Pad; rowY += h + 8; }
-                var r = new Rectangle(x, rowY, w, h); var grp = gr;
-                Chip(g, r, gr.Name, Groups.Matches(gr, mons), () => ApplyGroup(grp));
-                hits[hits.Count - 1].RightDo = () => DeleteGroup(grp);
+                var r = new Rectangle(x, rowY, w, h);
+                if (isNew) Chip(g, r, text, false, () => EditGroup(null), true);
+                else
+                {
+                    var grp = Groups.All[i];
+                    Chip(g, r, text, GroupIsWanted(grp), () => UseGroup(grp), false);
+                    hits[hits.Count - 1].RightDo = () => GroupMenu(grp);
+                }
                 x += w + 8;
             }
             y = rowY + h + 10;
@@ -704,47 +909,59 @@ class Popup : Form
         int third = (W - Pad * 2 - 16) / 3;
         var hereMon = mons.FirstOrDefault(m => m.Key == here);
         Button(g, new Rectangle(Pad, y, third, 34), "All on", false, AllOn);
-        Button(g, new Rectangle(Pad + third + 8, y, third, 34), "Only this screen", false, () => Only(hereMon));
+        Button(g, new Rectangle(Pad + third + 8, y, third, 34), "Only this screen", false, () => SetOnly(hereMon));
         Button(g, new Rectangle(Pad + (third + 8) * 2, y, third, 34), "Windows settings", false, () =>
         {
             Hide(); var s = screen; new Thread(() => Win.OpenDisplaySettingsOn(s)) { IsBackground = true }.Start();
         });
         y += 34;
+        if (Staged)
+        {
+            y += 8;
+            int half = (W - Pad * 2 - 8) / 2;
+            bool any = HasPending;
+            Button(g, new Rectangle(Pad, y, half, 38), "Reset", false, () => { ClearPending(); status = ""; LoadDetails(); Relayout(); }, !any);
+            Button(g, new Rectangle(Pad + half + 8, y, half, 38), "Apply", true, ApplyPending, !any);
+            y += 38;
+        }
         y = Status(g, y);
         return y + Pad;
     }
 
     int Card(Graphics g, Ccd.Monitor m, int y)
     {
-        bool open = m.Key == expanded && m.Active;
+        bool want = Want(m);
+        bool open = m.Key == expanded && m.Active && want;
         var r = new Rectangle(Pad, y, W - Pad * 2, CardH + (open ? DetailsH : 0));
         var head = new Rectangle(r.X, r.Y, r.Width, CardH);
         bool hov = head.Contains(mouse) && m.Active;
         Fill(g, r, hov && !open ? Theme.CardHover : Theme.Card, 8);
         if (g != null && open) using (var gp = Round(r, 8)) using (var pen = new Pen(Theme.Border)) g.DrawPath(pen, gp);
-        if (g != null && m.Active) using (var b = new SolidBrush(Theme.Accent)) g.FillRectangle(b, r.X, y + 16, 3, CardH - 32);
+        if (g != null && want) using (var b = new SolidBrush(Theme.Accent)) g.FillRectangle(b, r.X, y + 16, 3, CardH - 32);
 
         var sub = new List<string>();
-        if (!m.Active) sub.Add("Off");
+        bool changed = pOn.ContainsKey(m.Key);
+        if (changed) sub.Add(want ? "turns on when you apply" : "turns off when you apply");
+        else if (!m.Active) sub.Add("Off");
         else
         {
             sub.Add(m.Width + " × " + m.Height);
-            var cm = m.Key == expanded && curMode != null ? curMode : null;
-            if (cm != null) sub.Add(cm[2] + " Hz");
-            if (m.Primary) sub.Add("main");
+            if (m.Key == expanded && curMode != null) sub.Add(curMode[2] + " Hz");
+            if (WantMain() == m.Key) sub.Add("main");
             if (m.Key == here) sub.Add("this screen");
         }
         if (g != null)
         {
-            TextRenderer.DrawText(g, m.Name, FName, new Point(r.X + 16, y + 10), m.Active ? Theme.TextC : Theme.Dim, TextFormatFlags.NoPrefix);
-            TextRenderer.DrawText(g, string.Join("  ·  ", sub), FSub, new Point(r.X + 16, y + 34), Theme.Dim, TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(g, m.Name, FName, new Point(r.X + 16, y + 10), want ? Theme.TextC : Theme.Dim, TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(g, string.Join("  ·  ", sub), FSub, new Point(r.X + 16, y + 34), changed ? Theme.Accent : Theme.Dim, TextFormatFlags.NoPrefix);
         }
         var mk = m.Key; var mm = m;
-        if (m.Active) hits.Add(new Hit { R = head, Do = () => Expand(mk) });
+        bool canOpen = m.Active && want;
+        if (canOpen) hits.Add(new Hit { R = head, Do = () => Expand(mk) });
 
         var sw = new Rectangle(r.Right - 16 - 42, y + (CardH - 22) / 2, 42, 22);
-        Switch(g, sw, m.Active, () => ToggleScreen(mm));
-        if (m.Active)
+        Switch(g, sw, want, () => ToggleScreen(mm));
+        if (canOpen)
         {
             var cr = new Rectangle(sw.X - 12 - 28, y + (CardH - 28) / 2, 28, 28);
             if (g != null)
@@ -756,34 +973,35 @@ class Popup : Form
         }
         if (!open) return y + CardH;
 
-        // details, inside the same card
+        // details, inside the same card; a dot marks a value that changes when you press Apply
         int dy = y + CardH;
         if (g != null) using (var pen = new Pen(Theme.Border)) g.DrawLine(pen, r.X + 16, dy, r.Right - 16, dy);
         dy += 10;
         int cx = r.X + CtlX, cw = r.Right - 16 - cx;
 
-        Label(g, "Main display", r.X + 16, dy);
-        Switch(g, new Rectangle(r.Right - 16 - 42, dy + (RowH - 22) / 2, 42, 22), m.Primary, () => MakeMain(mm));
+        Label(g, "Main display", r.X + 16, dy, pMain == m.Key);
+        Switch(g, new Rectangle(r.Right - 16 - 42, dy + (RowH - 22) / 2, 42, 22), WantMain() == m.Key, () => MakeMain(mm));
         dy += RowH;
 
-        Label(g, "Rotation", r.X + 16, dy);
-        string[] rot = { "0°", "90°", "180°", "270°" };
-        Segmented(g, new Rectangle(cx, dy + 4, cw, RowH - 8), rot, m.Orientation, o => Rotate(mm, o));
+        Label(g, "Rotation", r.X + 16, dy, pRot.ContainsKey(m.Key));
+        Segmented(g, new Rectangle(cx, dy + 4, cw, RowH - 8), new[] { "0°", "90°", "180°", "270°" }, WantRot(m), o => Rotate(mm, o));
         dy += RowH;
 
-        Label(g, "Resolution", r.X + 16, dy);
+        var wm = WantMode(m);
+        Label(g, "Resolution", r.X + 16, dy, pMode.ContainsKey(m.Key) && curMode != null && (wm[0] != curMode[0] || wm[1] != curMode[1]));
         var rr = new Rectangle(cx, dy + 4, cw, RowH - 8);
-        Dropdown(g, rr, curMode != null ? curMode[0] + " × " + curMode[1] : "—", () => PickResolution(mm, rr));
+        Dropdown(g, rr, wm != null ? wm[0] + " × " + wm[1] : "—", () => PickResolution(mm, rr));
         dy += RowH;
 
-        Label(g, "Refresh rate", r.X + 16, dy);
+        Label(g, "Refresh rate", r.X + 16, dy, pMode.ContainsKey(m.Key) && curMode != null && wm[2] != curMode[2]);
         var fr = new Rectangle(cx, dy + 4, cw, RowH - 8);
-        Dropdown(g, fr, curMode != null ? curMode[2] + " Hz" : "—", () => PickRefresh(mm, fr));
+        Dropdown(g, fr, wm != null ? wm[2] + " Hz" : "—", () => PickRefresh(mm, fr));
         dy += RowH;
 
-        Label(g, "HDR", r.X + 16, dy);
-        if (hdr == 0) { if (g != null) TextRenderer.DrawText(g, "Not supported", FSub, new Rectangle(cx, dy, cw, RowH), Theme.Dim, TextFormatFlags.Right | TextFormatFlags.VerticalCenter); }
-        else Switch(g, new Rectangle(r.Right - 16 - 42, dy + (RowH - 22) / 2, 42, 22), hdr == 2, () => ToggleHdr(mm));
+        Label(g, "HDR", r.X + 16, dy, pHdr.ContainsKey(m.Key));
+        int hs = WantHdr(m);
+        if (hs == 0) { if (g != null) TextRenderer.DrawText(g, "Not supported", FSub, new Rectangle(cx, dy, cw, RowH), Theme.Dim, TextFormatFlags.Right | TextFormatFlags.VerticalCenter); }
+        else Switch(g, new Rectangle(r.Right - 16 - 42, dy + (RowH - 22) / 2, 42, 22), hs == 2, () => ToggleHdr(mm));
         return r.Bottom;
     }
 
@@ -793,14 +1011,16 @@ class Popup : Form
     {
         return new List<Setting>
         {
+            new Setting { Name = "Use an Apply button", Sub = "Tick first, then Apply. Off: changes happen at once.",
+                Get = () => Prefs.ApplyButton, Set = v => { Prefs.ApplyButton = v; Prefs.Save(); ClearPending(); } },
+            new Setting { Name = "Ask before keeping changes", Sub = "15-second undo box after every change",
+                Get = () => Prefs.Confirm, Set = v => { Prefs.Confirm = v; Prefs.Save(); } },
             new Setting { Name = "Light mode", Sub = "Light colours for the panel, menus and buttons",
                 Get = () => Prefs.Light, Set = v => { Prefs.Light = v; Prefs.Save(); Theme.Set(v); } },
             new Setting { Name = "Start with Windows", Sub = Installer.RunningInstalled ? "Starts the moment you sign in" : "Only for the installed copy",
                 Get = () => Prefs.Startup, Set = v => { Prefs.Startup = v; Prefs.Save(); if (Installer.RunningInstalled) Installer.SetStartup(v); } },
             new Setting { Name = "Restore my setup after sleep", Sub = "Puts your screens back if Windows reshuffles them",
                 Get = () => Prefs.RestoreAfterSleep, Set = v => { Prefs.RestoreAfterSleep = v; Prefs.Save(); } },
-            new Setting { Name = "Ask before keeping changes", Sub = "15-second undo box after every change",
-                Get = () => Prefs.Confirm, Set = v => { Prefs.Confirm = v; Prefs.Save(); } },
         };
     }
 
@@ -814,7 +1034,7 @@ class Popup : Form
             if (g != null)
             {
                 TextRenderer.DrawText(g, st.Name, FName, new Point(r.X + 16, y + 10), Theme.TextC);
-                TextRenderer.DrawText(g, st.Sub, FSub, new Point(r.X + 16, y + 34), Theme.Dim);
+                TextRenderer.DrawText(g, st.Sub, FSub, new Rectangle(r.X + 16, y + 34, r.Width - 16 - 70, 18), Theme.Dim, TextFormatFlags.EndEllipsis);
             }
             var s = st;
             Action flip = () => { try { s.Set(!s.Get()); status = ""; } catch (Exception ex) { status = ex.Message; } Invalidate(); };
@@ -826,6 +1046,109 @@ class Popup : Form
         y += 24;
         y = Status(g, y);
         return y + Pad - 4;
+    }
+
+    int LayoutGroupEditor(Graphics g, int y)
+    {
+        y = Header(g, y, editOriginal == null ? "New group" : "Edit group", true);
+
+        Section(g, "NAME", y); y += 20;
+        var nb = new Rectangle(Pad, y, W - Pad * 2, 36);
+        Fill(g, nb, Theme.Sunken, 6);
+        if (g != null) using (var gp = Round(nb, 6)) using (var pen = new Pen(nameBox.Focused ? Theme.Accent : Theme.Line)) g.DrawPath(pen, gp);
+        var tb = new Rectangle(nb.X + 10, nb.Y + (nb.Height - nameBox.PreferredHeight) / 2, nb.Width - 20, nameBox.PreferredHeight);
+        if (nameBox.Bounds != tb) nameBox.Bounds = tb;
+        y += 36 + 18;
+
+        // the two zones: drag screens between them (or click a screen to move it)
+        var all = mons.Select(m => m.Name).ToList();
+        foreach (var n in editOn) if (!all.Contains(n)) all.Add(n);    // screens in the group that aren't connected now
+        var outside = all.Where(n => !editOn.Contains(n)).ToList();
+
+        Section(g, "IN THIS GROUP  ·  click ★ to pick the main screen", y); y += 20;
+        zoneIn = ZoneRect(y, editOn);
+        DrawZone(g, zoneIn, editOn, true, "Drag screens here");
+        y = zoneIn.Bottom + 16;
+
+        Section(g, "OTHER SCREENS", y); y += 20;
+        zoneOut = ZoneRect(y, outside);
+        DrawZone(g, zoneOut, outside, false, "All screens are in the group");
+        y = zoneOut.Bottom + 16;
+
+        // floating chip while dragging
+        if (g != null && dragging && dragName != null)
+        {
+            var hot = zoneIn.Contains(mouse) ? zoneIn : zoneOut.Contains(mouse) ? zoneOut : Rectangle.Empty;
+            if (hot != Rectangle.Empty) using (var gp = Round(hot, 8)) using (var pen = new Pen(Theme.Accent, 2f)) g.DrawPath(pen, gp);
+            int w = TextRenderer.MeasureText(dragName, FBtn).Width + 28;
+            var fr = new Rectangle(mouse.X - w / 2, mouse.Y - 15, w, 30);
+            Fill(g, fr, Theme.Accent, 15);
+            TextRenderer.DrawText(g, dragName, FBtn, fr, Theme.OnAccent, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+        }
+
+        if (g != null) using (var pen = new Pen(Theme.Border)) g.DrawLine(pen, Pad, y, W - Pad, y);
+        y += 12;
+        int third = (W - Pad * 2 - 16) / 3;
+        if (editOriginal != null)
+        {
+            string orig = editOriginal;
+            Button(g, new Rectangle(Pad, y, third, 36), "Delete", false, () => { Groups.Remove(orig); GoTo(0); }, false, true);
+        }
+        Button(g, new Rectangle(Pad + third + 8, y, third, 36), "Cancel", false, () => GoTo(0));
+        Button(g, new Rectangle(Pad + (third + 8) * 2, y, third, 36), "Save", true, SaveEditedGroup);
+        y += 36;
+        y = Status(g, y);
+        return y + Pad;
+    }
+
+    Rectangle ZoneRect(int y, List<string> items)
+    {
+        int rows = 1, x = Pad + 10;
+        foreach (var n in items)
+        {
+            int w = ChipW(n);
+            if (x + w > W - Pad - 10) { rows++; x = Pad + 10; }
+            x += w + 8;
+        }
+        return new Rectangle(Pad, y, W - Pad * 2, 20 + rows * 30 + (rows - 1) * 8);
+    }
+
+    int ChipW(string n) { return Math.Min(W - Pad * 2 - 20, TextRenderer.MeasureText(n, FBtn).Width + 28 + 22); }
+
+    void DrawZone(Graphics g, Rectangle z, List<string> items, bool inGroup, string empty)
+    {
+        if (g != null)
+        {
+            Fill(g, z, Theme.Sunken, 8);
+            using (var gp = Round(z, 8)) using (var pen = new Pen(Theme.Line) { DashStyle = inGroup ? DashStyle.Dash : DashStyle.Solid }) g.DrawPath(pen, gp);
+            if (items.Count == 0) TextRenderer.DrawText(g, empty, FSub, z, Theme.Dim, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        }
+        int x = z.X + 10, y = z.Y + 10;
+        foreach (var n in items)
+        {
+            int w = ChipW(n);
+            if (x + w > z.Right - 10) { x = z.X + 10; y += 38; }
+            var r = new Rectangle(x, y, w, 30);
+            bool connected = mons.Any(m => m.Name == n);
+            bool isMain = inGroup && editMain == n && editOn.Count > 1;
+            var name = n;
+            if (g != null && !(dragging && dragName == n))
+            {
+                Fill(g, r, isMain ? Theme.AccentSoft : r.Contains(mouse) ? Theme.CardHover : Theme.Card, 15);
+                using (var gp = Round(r, 15)) using (var pen = new Pen(isMain ? Theme.Accent : Theme.Line)) g.DrawPath(pen, gp);
+                TextRenderer.DrawText(g, inGroup ? "★" : "+", FIcon, new Rectangle(r.X + 6, r.Y, 20, r.Height),
+                    inGroup ? (isMain ? Theme.Accent : Theme.Line) : Theme.Dim, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                TextRenderer.DrawText(g, n + (connected ? "" : " (not connected)"), FBtn, new Rectangle(r.X + 24, r.Y, r.Width - 30, r.Height),
+                    connected ? Theme.TextC : Theme.Dim, TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            }
+            if (inGroup)
+            {
+                hits.Add(new Hit { R = r, Drag = name, Do = () => RemoveFromGroup(name) });
+                hits.Add(new Hit { R = new Rectangle(r.X, r.Y, 26, r.Height), Drag = name, Do = () => { editMain = name; Invalidate(); } });
+            }
+            else hits.Add(new Hit { R = r, Drag = name, Do = () => AddToGroup(name) });
+            x += w + 8;
+        }
     }
 
     // ---------- building blocks (one look everywhere) ----------
@@ -851,15 +1174,11 @@ class Popup : Form
         if (g != null) TextRenderer.DrawText(g, text, FSec, new Point(Pad + 2, y), Theme.Dim);
     }
 
-    void Label(Graphics g, string text, int x, int y)
+    void Label(Graphics g, string text, int x, int y, bool changed)
     {
-        if (g != null) TextRenderer.DrawText(g, text, FLabel, new Rectangle(x, y, CtlX - 16, RowH), Theme.TextC, TextFormatFlags.VerticalCenter);
-    }
-
-    void LinkText(Graphics g, Rectangle r, string text, Action a)
-    {
-        if (g != null) TextRenderer.DrawText(g, text, FBtn, r, r.Contains(mouse) ? Theme.AccentHover : Theme.Accent, TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
-        hits.Add(new Hit { R = r, Do = a });
+        if (g == null) return;
+        if (changed) using (var b = new SolidBrush(Theme.Accent)) g.FillEllipse(b, x - 10, y + RowH / 2 - 3, 6, 6);
+        TextRenderer.DrawText(g, text, FLabel, new Rectangle(x, y, CtlX - 16, RowH), changed ? Theme.Accent : Theme.TextC, TextFormatFlags.VerticalCenter);
     }
 
     void IconButton(Graphics g, Rectangle r, string glyph, Action a)
@@ -872,25 +1191,27 @@ class Popup : Form
         hits.Add(new Hit { R = r, Do = a });
     }
 
-    void Button(Graphics g, Rectangle r, string text, bool primary, Action a)
+    void Button(Graphics g, Rectangle r, string text, bool primary, Action a, bool disabled = false, bool danger = false)
     {
         if (g != null)
         {
-            bool hov = r.Contains(mouse);
-            Fill(g, r, primary ? (hov ? Theme.AccentHover : Theme.Accent) : (hov ? Theme.CardHover : Theme.Card), 6);
-            TextRenderer.DrawText(g, text, FBtn, r, primary ? Theme.OnAccent : Theme.TextC, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            bool hov = r.Contains(mouse) && !disabled;
+            Color bg = primary ? (disabled ? Theme.Off : hov ? Theme.AccentHover : Theme.Accent) : (hov ? Theme.CardHover : Theme.Card);
+            Color fg = primary ? (disabled ? Theme.Dim : Theme.OnAccent) : disabled ? Theme.Line : danger ? Theme.Warn : Theme.TextC;
+            Fill(g, r, bg, 6);
+            TextRenderer.DrawText(g, text, primary ? FName : FBtn, r, fg, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
         }
-        hits.Add(new Hit { R = r, Do = a });
+        if (!disabled) hits.Add(new Hit { R = r, Do = a });
     }
 
-    void Chip(Graphics g, Rectangle r, string text, bool active, Action a)
+    void Chip(Graphics g, Rectangle r, string text, bool active, Action a, bool ghost)
     {
         if (g != null)
         {
             bool hov = r.Contains(mouse);
-            Fill(g, r, active ? Theme.AccentSoft : hov ? Theme.CardHover : Theme.Card, r.Height / 2);
-            using (var gp = Round(r, r.Height / 2)) using (var pen = new Pen(active ? Theme.Accent : Theme.Line)) g.DrawPath(pen, gp);
-            TextRenderer.DrawText(g, text, FBtn, r, active ? Theme.Accent : Theme.TextC, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            Fill(g, r, active ? Theme.AccentSoft : hov ? Theme.CardHover : ghost ? Theme.Bg : Theme.Card, r.Height / 2);
+            using (var gp = Round(r, r.Height / 2)) using (var pen = new Pen(active ? Theme.Accent : Theme.Line) { DashStyle = ghost ? DashStyle.Dash : DashStyle.Solid }) g.DrawPath(pen, gp);
+            TextRenderer.DrawText(g, text, FBtn, r, active ? Theme.Accent : ghost ? Theme.Dim : Theme.TextC, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
         }
         hits.Add(new Hit { R = r, Do = a });
     }
@@ -973,14 +1294,18 @@ class Popup : Form
     // For --snapshot: render a page without showing the window.
     public Bitmap Render(Screen on, int startPage, bool expandHere)
     {
-        page = startPage; Reload(on);
-        if (expandHere && here != null) { expanded = here; LoadDetails(); Measure(); }
+        Reload(on);
+        if (startPage == 2) EditGroup(null);
+        page = startPage;
+        if (expandHere && here != null) { expanded = here; LoadDetails(); }
+        Measure();
         var bmp = new Bitmap(Width, Height);
         using (var g = Graphics.FromImage(bmp))
         {
             g.Clear(Theme.Bg); g.SmoothingMode = SmoothingMode.AntiAlias; DoLayout(g);
             using (var pen = new Pen(Theme.Border)) g.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
         }
+        if (page == 2) { var h = nameBox.Handle; nameBox.DrawToBitmap(bmp, nameBox.Bounds); }
         return bmp;
     }
 }
@@ -1524,6 +1849,7 @@ static class Prefs
     public static bool Confirm = false;      // the 15-second "Keep these display settings?" box (off by default)
     public static bool Light = false;
     public static bool Startup = true;
+    public static bool ApplyButton = true;   // tick changes first, then Apply (off: every click applies at once)
     public static List<string> On = new List<string>();
     public static string Main;
     static string FilePath { get { return System.IO.Path.Combine(Installer.Dir, "prefs.txt"); } }
@@ -1541,6 +1867,7 @@ static class Prefs
                 else if (k == "confirm") Confirm = v == "1";
                 else if (k == "theme") Light = v == "light";
                 else if (k == "startup") Startup = v != "0";
+                else if (k == "applybutton") ApplyButton = v != "0";
                 else if (k == "main") Main = v.Length > 0 ? v : null;
                 else if (k == "on") On = v.Split('\t').Where(x => x.Length > 0).ToList();
             }
@@ -1554,7 +1881,7 @@ static class Prefs
         {
             System.IO.Directory.CreateDirectory(Installer.Dir);
             System.IO.File.WriteAllLines(FilePath, new[] { "restore=" + (RestoreAfterSleep ? "1" : "0"), "confirm=" + (Confirm ? "1" : "0"),
-                "theme=" + (Light ? "light" : "dark"), "startup=" + (Startup ? "1" : "0"), "main=" + (Main ?? ""), "on=" + string.Join("\t", On) });
+                "theme=" + (Light ? "light" : "dark"), "startup=" + (Startup ? "1" : "0"), "applybutton=" + (ApplyButton ? "1" : "0"), "main=" + (Main ?? ""), "on=" + string.Join("\t", On) });
         }
         catch { }
     }
@@ -1619,11 +1946,14 @@ static class Groups
         catch (Exception ex) { Log.Write(ex); }
     }
 
-    public static void Save(string name, List<string> on, string main)
+    // Saves a group; replaceName = the group being edited (it keeps its place in the list, even if renamed).
+    public static void Save(string name, List<string> on, string main, string replaceName = null)
     {
         name = Clean(name); if (name.Length == 0 || on.Count == 0) return;
-        All.RemoveAll(gr => gr.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
-        All.Add(new Group { Name = name, Main = main, On = on.Select(Clean).ToList() });
+        var g = new Group { Name = name, Main = main, On = on.Select(Clean).ToList() };
+        int at = All.FindIndex(gr => gr.Name.Equals(replaceName ?? name, StringComparison.OrdinalIgnoreCase));
+        All.RemoveAll(gr => gr.Name.Equals(name, StringComparison.OrdinalIgnoreCase) || (replaceName != null && gr.Name.Equals(replaceName, StringComparison.OrdinalIgnoreCase)));
+        if (at < 0 || at > All.Count) All.Add(g); else All.Insert(at, g);
         Write();
     }
 
@@ -1653,38 +1983,6 @@ static class Groups
         var mm = Ccd.List().FirstOrDefault(m => m.Name == gr.Main && m.Active);
         if (mm != null && !mm.Primary && want.Count > 1) Ccd.SetPrimary(mm.Key);
         return () => Ccd.Restore(before, beforeMain);
-    }
-}
-
-// Small themed "type a name" box.
-class NameDialog : Form
-{
-    public static string Ask(string title, string detail, Screen on)
-    {
-        using (var d = new NameDialog(title, detail))
-        {
-            var wa = (on ?? Screen.FromPoint(Cursor.Position)).WorkingArea;
-            d.Location = new Point(wa.X + (wa.Width - d.Width) / 2, wa.Y + (wa.Height - d.Height) / 2);
-            return d.ShowDialog() == DialogResult.OK ? d.box.Text.Trim() : null;
-        }
-    }
-
-    readonly TextBox box;
-    NameDialog(string title, string detail)
-    {
-        FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; TopMost = true; StartPosition = FormStartPosition.Manual;
-        BackColor = Theme.Bg; Size = new Size(380, 176); Font = new Font("Segoe UI", 10f); KeyPreview = true;
-        Controls.Add(new Label { Text = title, ForeColor = Theme.TextC, Font = new Font("Segoe UI Semibold", 13f), Location = new Point(18, 14), AutoSize = true });
-        Controls.Add(new Label { Text = detail, ForeColor = Theme.Dim, Font = new Font("Segoe UI", 8.5f), Location = new Point(18, 46), Size = new Size(344, 18), AutoEllipsis = true, UseMnemonic = false });
-        box = new TextBox { Location = new Point(18, 72), Width = 344, BackColor = Theme.Card, ForeColor = Theme.TextC, BorderStyle = BorderStyle.FixedSingle, MaxLength = 40 };
-        Controls.Add(box);
-        var ok = new Button { Text = "Save", Location = new Point(18, 120), Size = new Size(166, 36), FlatStyle = FlatStyle.Flat, BackColor = Theme.Accent, ForeColor = Theme.OnAccent, DialogResult = DialogResult.OK };
-        var cancel = new Button { Text = "Cancel", Location = new Point(196, 120), Size = new Size(166, 36), FlatStyle = FlatStyle.Flat, BackColor = Theme.Card, ForeColor = Theme.TextC, DialogResult = DialogResult.Cancel };
-        ok.FlatAppearance.BorderSize = 0; cancel.FlatAppearance.BorderSize = 0;
-        Controls.Add(ok); Controls.Add(cancel);
-        AcceptButton = ok; CancelButton = cancel;
-        Paint += (s, e) => { using (var p = new Pen(Theme.Accent)) e.Graphics.DrawRectangle(p, 0, 0, Width - 1, Height - 1); };
-        Shown += (s, e) => { Activate(); box.Focus(); };
     }
 }
 
@@ -1889,11 +2187,11 @@ static class Program
                 {
                     Prefs.Load(); Groups.Load(); Theme.Light = args.Contains("light") || Prefs.Light;
                     string mode = args.Length > 2 ? args[2] : "";
-                    var bmp = new Popup().Render(Screen.FromPoint(Cursor.Position), mode == "settings" ? 1 : 0, mode == "open");
+                    var bmp = new Popup().Render(Screen.FromPoint(Cursor.Position), mode == "settings" ? 1 : mode == "group" ? 2 : 0, mode == "open");
                     bmp.Save(args[1]); return 0;
                 }
             }
-            Console.WriteLine("Usage: --list | --group NAME | --only NAME | --set N1,N2 | --all | --primary NAME | --orient NAME landscape|portrait|landscape-flipped|portrait-flipped | --settings | --snapshot FILE [settings|open] [light]");
+            Console.WriteLine("Usage: --list | --group NAME | --only NAME | --set N1,N2 | --all | --primary NAME | --orient NAME landscape|portrait|landscape-flipped|portrait-flipped | --settings | --snapshot FILE [settings|open|group] [light]");
             return 1;
         }
         catch (Exception ex) { Console.WriteLine(ex.Message); return 1; }

@@ -36,10 +36,11 @@ MonitorSwitch puts a small button on the taskbar of **every** active screen. Cli
 One panel, opened on whichever screen you're looking at:
 
 - **Map** of how your screens are arranged (main marked ★). Click a screen in the map to open its card.
-- **A card per screen** with an on/off switch. Click the card (or its arrow) to open that screen's settings right inside it: main display, rotation (0° / 90° / 180° / 270°), resolution, refresh rate and HDR. Changes apply straight away.
-- **Groups** — click **+ Save current** to save the screens you have on (and which one is main) under a name like "Gaming" or "Work"; one click switches back to it. Right-click a group to delete it. Also in the tray menu and on the command line (`--group NAME`).
+- **A card per screen** with an on/off switch. Click the card (or its arrow) to open that screen's settings right inside it: main display, rotation (0° / 90° / 180° / 270°), resolution, refresh rate and HDR.
+- **Apply button or instant — your choice** (Settings › *Use an Apply button*, on by default). With it on, you tick what you want (screens on/off, main, rotation, resolution, refresh rate, HDR, a group) and press **Apply**; changed values are marked with a dot and **Reset** throws them away. With it off, every click takes effect at once.
+- **Groups** — **+ New group** opens the group editor: type a name, drag screens into the group (or click them), click ★ on the one that should be main, Save. Click a group to use it; right-click it to edit or delete it. Also in the tray menu and on the command line (`--group NAME`).
 - **All on**, **Only this screen**, and **Windows settings** (opens Settings › Display on the screen you're on).
-- **Settings** (gear icon): light mode, start with Windows, restore after sleep, and an optional 15-second undo box after every change (off by default).
+- **Settings** (gear icon): Apply button or instant, an optional 15-second undo box after every change (off by default), light mode, start with Windows, restore after sleep.
 
 The button on each taskbar has two parts: the screens icon opens the panel, the small arrow opens it with that screen's card already open.
 
@@ -83,7 +84,7 @@ MonitorSwitch.exe --orient "27GL850" portrait     landscape | portrait | landsca
 MonitorSwitch.exe --settings                      open display settings on the screen under the mouse
 MonitorSwitch.exe --install / --uninstall         per-user install (no prompt) / remove (asks first)
 MonitorSwitch.exe --uninstall-quiet               remove without asking
-MonitorSwitch.exe --snapshot FILE.png [settings|open] [light]   save a picture of the panel (used for these docs)
+MonitorSwitch.exe --snapshot FILE.png [settings|open|group] [light]   save a picture of the panel (used for these docs)
 ```
 
 Monitor names are the ones `--list` prints. Command-line changes apply immediately, without the 15-second safety box.
