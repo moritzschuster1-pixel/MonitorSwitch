@@ -9,21 +9,24 @@ Turn individual monitors on and off, choose the main display, and rotate screens
 
 ## Install (one click)
 
-1. Download **[MonitorSwitch.exe](https://github.com/moritzschuster1-pixel/MonitorSwitch/releases/latest/download/MonitorSwitch.exe)** from the latest release.
-2. Double-click it and press **OK**.
+1. Download **[MonitorSwitch.exe](https://github.com/moritzschuster1-pixel/MonitorSwitch/releases/latest/download/MonitorSwitch.exe)**.
+2. Double-click it and press **Install**.
 
-That's it — it installs for your user only (no admin rights), starts right away, and starts with Windows from then on (turn that off in Settings).
+It installs for your user only (no admin rights), starts right away, and starts with Windows from then on (turn that off in Settings).
 
 > Windows may show **"Windows protected your PC"** the first time, because the exe isn't code-signed. Click **More info → Run anyway**. If you'd rather not trust a downloaded exe, build it yourself from source — see below.
+
+**Updating:** download the new MonitorSwitch.exe, double-click it and press **Update**. Your settings and groups are kept.
 
 ## Uninstall (one click)
 
 Any of these:
 
-- **Settings → Apps → Installed apps → Monitors (MonitorSwitch) → Uninstall**
+- Double-click the downloaded **MonitorSwitch.exe** again and press **Uninstall**
 - Start menu → **Uninstall Monitors**
+- **Settings → Apps → Installed apps → Monitors (MonitorSwitch) → Uninstall**
 
-It removes everything it added: the program folder, its shortcuts and its Apps entry. Your monitors stay set up exactly as they are.
+It removes everything it added: the program, its settings and groups, its shortcuts, its startup entry and its Apps entry. Your monitors stay set up exactly as they are.
 
 ## Why
 

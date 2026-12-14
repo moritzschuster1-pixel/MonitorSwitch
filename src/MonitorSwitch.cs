@@ -13,8 +13,8 @@ using System.Windows.Forms;
 
 [assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 [assembly: System.Reflection.AssemblyTitle("Monitors (MonitorSwitch)")]
-[assembly: System.Reflection.AssemblyVersion("1.3.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.3.1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.4.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.4.0.0")]
 
 static class Ccd
 {
@@ -367,6 +367,8 @@ static class Ccd
 static class Win
 {
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool ReleaseCapture();
+    [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr h);
@@ -1737,7 +1739,7 @@ class HotkeyWindow : NativeWindow
 // Startup + Start menu shortcuts, and an entry in Settings > Apps (HKCU only).
 static class Installer
 {
-    public const string Version = "1.3.1";
+    public const string Version = "1.4.0";
     const string AppName = "Monitors (MonitorSwitch)";
     const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\MonitorSwitch";
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool DeleteFile(string path);
@@ -1761,28 +1763,16 @@ static class Installer
     static string UninstallLnk { get { return System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Uninstall Monitors.lnk"); } }
     static string DesktopLnk { get { return System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Monitors.lnk"); } }
 
-    // Double-clicked from Downloads etc.: ask, install, start.
-    public static int Prompt()
+    // Double-clicked from Downloads etc.: the setup window (Install, or Update / Uninstall when already installed).
+    public static int Prompt() { return SetupWindow.Run(false); }
+
+    public static Version InstalledVersion
     {
-        bool update = System.IO.File.Exists(Exe);
-        Version installed = null;
-        try { if (update) installed = new Version(FileVersionInfo.GetVersionInfo(Exe).FileVersion); } catch { }
-        var mine = typeof(Installer).Assembly.GetName().Version;
-        string msg = installed != null && installed > mine
-            ? "A newer version (" + installed + ") is already installed.\n\nReplace it with this older version " + Version + "?"
-            : update
-            ? "Update Monitors to version " + Version + "?"
-            : "Install Monitors?\n\n" +
-              "Adds a small button to every screen's taskbar for turning monitors on/off, picking the main display and rotating screens. " +
-              "No admin rights needed. It installs to your AppData folder, starts when you sign in, adds itself to the Start menu, " +
-              "and lists itself under Settings > Apps.\n\n" +
-              "Uninstall any time from Settings > Apps, or 'Uninstall Monitors' in the Start menu.";
-        if (MessageBox.Show(msg, "Monitors " + Version, MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK) return 1;
-        try { Install(); }
-        catch (Exception ex) { MessageBox.Show("Install failed: " + ex.Message, "Monitors", MessageBoxButtons.OK, MessageBoxIcon.Error); return 1; }
-        Process.Start(new ProcessStartInfo(Exe) { UseShellExecute = false, WorkingDirectory = Dir });
-        return 0;
+        get { try { return System.IO.File.Exists(Exe) ? new Version(FileVersionInfo.GetVersionInfo(Exe).FileVersion) : null; } catch { return null; } }
     }
+    public static Version MyVersion { get { return typeof(Installer).Assembly.GetName().Version; } }
+
+    public static void StartInstalled() { Process.Start(new ProcessStartInfo(Exe) { UseShellExecute = false, WorkingDirectory = Dir }); }
 
     public static void Install()
     {
@@ -1815,33 +1805,37 @@ static class Installer
         }
     }
 
+    // --uninstall (Start menu, Settings > Apps): removes at once, then says so. Windows' Apps page already asks first.
     public static int Uninstall(bool quiet)
     {
-        if (!quiet && MessageBox.Show("Remove Monitors from this PC?\n\nYour monitors stay set up exactly as they are now.", "Monitors",
-                MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return 1;
+        RemoveAll();
+        if (!quiet) SetupWindow.Run(true);
+        if (RunningInstalled) DeleteSelfAfterExit();
+        return 0;
+    }
+
+    // Removes everything Install added. Our own exe is left only while it is the one running (see DeleteSelfAfterExit).
+    public static void RemoveAll()
+    {
         StopOthers();
         try { SetStartup(false); } catch { }
         foreach (var l in new[] { StartupLnk, MenuLnk, UninstallLnk }) TryDelete(l);
         if (ShortcutPointsHere(DesktopLnk)) TryDelete(DesktopLnk);
         try { Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(UninstallKey, false); } catch { }
-
-        string dir = Dir;
         // Only ever delete our own files, then the folder if (and only if) it's now empty.
-        foreach (var f in OurFiles) if (!(RunningInstalled && f == "MonitorSwitch.exe")) TryDelete(System.IO.Path.Combine(dir, f));
-        if (!quiet) MessageBox.Show("Monitors has been removed.", "Monitors", MessageBoxButtons.OK, MessageBoxIcon.Information);
-        if (RunningInstalled)
-        {
-            // Our own exe is still running, so a hidden cmd removes it (and the then-empty folder) after we exit.
-            // The path is built only from %LOCALAPPDATA%; refuse anything cmd could misread.
-            if (dir.IndexOfAny(new[] { '"', '%', '^', '&', '|', '<', '>', '!' }) < 0)
-            {
-                string cmd = System.IO.Path.Combine(Environment.SystemDirectory, "cmd.exe");
-                Process.Start(new ProcessStartInfo(cmd, "/d /c ping -n 3 127.0.0.1 >nul & del /f /q \"" + Exe + "\" & rmdir \"" + dir + "\"")
-                    { CreateNoWindow = true, UseShellExecute = false, WindowStyle = ProcessWindowStyle.Hidden, WorkingDirectory = Environment.SystemDirectory });
-            }
-        }
-        else { try { System.IO.Directory.Delete(dir, false); } catch { } }
-        return 0;
+        foreach (var f in OurFiles) if (!(RunningInstalled && f == "MonitorSwitch.exe")) TryDelete(System.IO.Path.Combine(Dir, f));
+        if (!RunningInstalled) { try { System.IO.Directory.Delete(Dir, false); } catch { } }
+    }
+
+    // Our own exe is still running, so a hidden cmd removes it (and the then-empty folder) once we have exited.
+    // The path is built only from %LOCALAPPDATA%; refuse anything cmd could misread.
+    static void DeleteSelfAfterExit()
+    {
+        string dir = Dir;
+        if (dir.IndexOfAny(new[] { '"', '%', '^', '&', '|', '<', '>', '!' }) >= 0) return;
+        string cmd = System.IO.Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        Process.Start(new ProcessStartInfo(cmd, "/d /c ping -n 3 127.0.0.1 >nul & del /f /q \"" + Exe + "\" & rmdir \"" + dir + "\"")
+            { CreateNoWindow = true, UseShellExecute = false, WindowStyle = ProcessWindowStyle.Hidden, WorkingDirectory = Environment.SystemDirectory });
     }
 
     // Start at sign-in: Windows' standard per-user Run entry (HKCU\...\Run), like most apps.
@@ -1942,6 +1936,140 @@ static class Installer
         }
         catch { return false; }
     }
+}
+
+// The setup window: what you see when you double-click the downloaded exe. One click installs (or updates);
+// when it is already installed, one click uninstalls. Also says "removed" after an uninstall from the Start menu or Settings.
+class SetupWindow : Form
+{
+    readonly float k;
+    readonly Label title, body;
+    readonly Button primary, second, cancel;
+    bool removedMode;
+    Button[] shown = new Button[0];   // the buttons in use (Control.Visible reads false until the window is on screen)
+    int S(int v) { return (int)Math.Round(v * k); }
+
+    public static int Run(bool removed)
+    {
+        try { Prefs.Load(); Theme.Light = Prefs.Light; } catch { }
+        using (var w = new SetupWindow(removed)) { Application.Run(w); return w.result; }
+    }
+    int result = 1;
+
+    SetupWindow(bool removed)
+    {
+        using (var g = Graphics.FromHwnd(IntPtr.Zero)) k = Math.Max(1f, g.DpiX / 96f);
+        Text = "Monitors " + Installer.Version;
+        Icon = Program.MakeIcon();
+        FormBorderStyle = FormBorderStyle.None; StartPosition = FormStartPosition.CenterScreen; ShowInTaskbar = true; KeyPreview = true;
+        BackColor = Theme.Bg; ForeColor = Theme.TextC; Font = new Font("Segoe UI", 10f);
+        ClientSize = new Size(S(460), S(200));
+        title = new Label { ForeColor = Theme.TextC, Font = new Font("Segoe UI Semibold", 14f), AutoSize = false, Location = new Point(S(24), S(20)), Size = new Size(S(412), S(32)) };
+        body = new Label { ForeColor = Theme.Dim, AutoSize = false, Location = new Point(S(24), S(58)) };
+        primary = MakeButton(true); second = MakeButton(false); cancel = MakeButton(false);
+        cancel.Text = "Cancel"; cancel.Click += (s, e) => Close();
+        Controls.AddRange(new Control[] { title, body, primary, second, cancel });
+        KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape) Close(); };
+        Paint += (s, e) => { using (var p = new Pen(Theme.Border)) e.Graphics.DrawRectangle(p, 0, 0, ClientSize.Width - 1, ClientSize.Height - 1); };
+        // Borderless: drag anywhere on the background to move it.
+        MouseDown += (s, e) => { if (e.Button == MouseButtons.Left) { Win.ReleaseCapture(); Win.SendMessage(Handle, 0xA1, (IntPtr)2, IntPtr.Zero); } };
+        primary.Click += (s, e) => OnPrimary();
+        second.Click += (s, e) => DoUninstall();
+        if (removed) ShowRemoved(); else ShowChoice();
+    }
+
+    Button MakeButton(bool accent)
+    {
+        var b = new Button { FlatStyle = FlatStyle.Flat, Size = new Size(S(132), S(38)), Font = new Font("Segoe UI", 10f, accent ? FontStyle.Bold : FontStyle.Regular),
+            BackColor = accent ? Theme.Accent : Theme.Card, ForeColor = accent ? Theme.OnAccent : Theme.TextC, Cursor = Cursors.Hand };
+        b.FlatAppearance.BorderSize = accent ? 0 : 1; b.FlatAppearance.BorderColor = Theme.Border;
+        b.FlatAppearance.MouseOverBackColor = accent ? Theme.AccentHover : Theme.CardHover;
+        return b;
+    }
+
+    void ShowChoice()
+    {
+        var have = Installer.InstalledVersion; var mine = Installer.MyVersion;
+        if (have == null)
+        {
+            title.Text = "Install Monitors";
+            body.Text = "Puts a small button on every screen's taskbar for switching monitors on and off, picking the main display, " +
+                        "rotating screens and changing resolution, refresh rate and HDR.\n\n" +
+                        "Installs for you only, no admin rights. Starts now and whenever you sign in.";
+            primary.Text = "Install"; Use(primary, cancel);
+        }
+        else
+        {
+            title.Text = "Monitors " + Short(have) + " is installed";
+            body.Text = have < mine ? "Update it to version " + Installer.Version + ", or remove it from this PC."
+                      : have > mine ? "This file is an older version (" + Installer.Version + "). You can put it back over the newer one, or remove Monitors from this PC."
+                      : "This is the same version. You can reinstall it, or remove Monitors from this PC.";
+            primary.Text = have < mine ? "Update" : have > mine ? "Install " + Installer.Version : "Reinstall";
+            second.Text = "Uninstall"; Use(second, primary, cancel);
+        }
+        Layout3();
+        ActiveControl = primary;
+    }
+
+    void ShowRemoved()
+    {
+        removedMode = true;
+        title.Text = "Monitors has been removed";
+        body.Text = "Everything it added is gone: the program, its shortcuts, its startup entry and its Apps entry. " +
+                    "Your monitors stay set up exactly as they are.";
+        primary.Text = "Close"; Use(primary);
+        Layout3();
+        ActiveControl = primary;
+    }
+
+    void Layout3()
+    {
+        int w = ClientSize.Width - S(48);
+        var size = TextRenderer.MeasureText(body.Text, body.Font, new Size(w, 2000), TextFormatFlags.WordBreak);
+        body.Size = new Size(w, size.Height + S(4));
+        int y = body.Bottom + S(20);
+        var buttons = shown.Where(b => b != second).ToList();
+        foreach (var b in shown) b.Width = Math.Max(S(110), TextRenderer.MeasureText(b.Text, b.Font).Width + S(32));
+        int x = ClientSize.Width - S(24);
+        for (int i = buttons.Count - 1; i >= 0; i--) { x -= buttons[i].Width; buttons[i].Location = new Point(x, y); x -= S(10); }
+        // Uninstall sits on the left, away from the main button.
+        if (shown.Contains(second)) second.Location = new Point(S(24), y);
+        ClientSize = new Size(ClientSize.Width, y + S(38) + S(24));
+        CenterToScreen();
+        Invalidate();
+    }
+
+    void Use(params Button[] list)
+    {
+        shown = list;
+        foreach (var b in new[] { primary, second, cancel }) b.Visible = list.Contains(b);
+    }
+
+    static string Short(Version v) { return v.Major + "." + v.Minor + "." + v.Build; }
+
+    void OnPrimary()
+    {
+        if (removedMode) { result = 0; Close(); return; }
+        try { Installer.Install(); }
+        catch (Exception ex) { Fail("Install failed: " + ex.Message); return; }
+        try { Installer.StartInstalled(); } catch (Exception ex) { Fail("Installed, but it could not start: " + ex.Message); return; }
+        result = 0; Close();
+    }
+
+    void DoUninstall()
+    {
+        try { Installer.RemoveAll(); }
+        catch (Exception ex) { Fail("Uninstall failed: " + ex.Message); return; }
+        result = 0;
+        ShowRemoved();
+    }
+
+    void Fail(string msg)
+    {
+        body.Text = msg; body.ForeColor = Theme.Warn; Layout3();
+    }
+
+    protected override void OnShown(EventArgs e) { base.OnShown(e); Activate(); }
 }
 
 // Remembers the last setup you confirmed with "Keep changes", and puts it back if Windows changes it
