@@ -52,8 +52,10 @@ static class Ccd
     public class Monitor
     {
         public string Name; public LUID Adapter; public uint TargetId; public bool Active; public bool Primary; public string Gdi; public int X;
+        public bool Headset;      // a VR headset: you can't see Windows on it, so it never counts as "a screen that's on"
         public int Y, Width, Height;
         public int Orientation;   // 0 = landscape, 1 = portrait, 2 = landscape (flipped), 3 = portrait (flipped)
+        public string Connection; // HDMI, DisplayPort, ... (the cable/port sets the highest refresh rate Windows offers)
         public static readonly string[] OrientationNames = { "Landscape", "Portrait", "Landscape (flipped)", "Portrait (flipped)" };
         public string Key { get { return Adapter.Low + ":" + Adapter.High + ":" + TargetId; } }
     }
@@ -77,12 +79,53 @@ static class Ccd
         }
     }
 
-    static string FriendlyName(LUID adapter, uint id)
+    static string FriendlyName(LUID adapter, uint id, out bool headset)
     {
         var n = new TARGET_NAME();
         n.header.type = 2; n.header.size = (uint)Marshal.SizeOf(typeof(TARGET_NAME)); n.header.adapterId = adapter; n.header.id = id;
-        if (DisplayConfigGetDeviceInfo(ref n) == 0 && !string.IsNullOrEmpty(n.friendlyName)) return n.friendlyName;
-        return "Display " + id;
+        bool ok = DisplayConfigGetDeviceInfo(ref n) == 0;
+        string name = ok && !string.IsNullOrEmpty(n.friendlyName) ? n.friendlyName : "Display " + id;
+        headset = LooksLikeHeadset(name, ok && (n.flags & 4) != 0 ? n.edidManufactureId : (ushort)0) || IsSpecialized(adapter, id);
+        return name;
+    }
+
+    // VR headsets: known headset makers' EDID IDs, headset words in the name, or Windows marking the display as specialized.
+    static readonly string[] HeadsetMakers = { "VLV", "HVR", "OVR", "PVR", "PXN", "BIG" };   // Valve, HTC, Oculus/Meta, Pimax (2), Bigscreen
+    static bool LooksLikeHeadset(string name, ushort edidMaker)
+    {
+        if (edidMaker != 0)
+        {
+            int v = ((edidMaker & 0xFF) << 8) | (edidMaker >> 8);   // stored big-endian
+            string id = new string(new[] { (char)('A' - 1 + ((v >> 10) & 31)), (char)('A' - 1 + ((v >> 5) & 31)), (char)('A' - 1 + (v & 31)) });
+            if (HeadsetMakers.Contains(id)) return true;
+        }
+        return System.Text.RegularExpressions.Regex.IsMatch(name ?? "",
+            @"\bVR\b|\bHMD\b|headset|vive|\brift\b|oculus|quest|reverb|pimax|varjo|valve index|mixed reality|bigscreen beyond",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+    }
+
+    [StructLayout(LayoutKind.Sequential)] struct SPECIALIZATION { public HEADER header; public uint value; }
+    [DllImport("user32.dll")] static extern int DisplayConfigGetDeviceInfo(ref SPECIALIZATION req);
+    static bool IsSpecialized(LUID adapter, uint id)
+    {
+        try
+        {
+            var q = new SPECIALIZATION();
+            q.header.type = 12; q.header.size = (uint)Marshal.SizeOf(typeof(SPECIALIZATION)); q.header.adapterId = adapter; q.header.id = id;
+            return DisplayConfigGetDeviceInfo(ref q) == 0 && (q.value & 1) != 0;   // isSpecializationEnabled
+        }
+        catch { return false; }
+    }
+
+    // The one safety rule, checked before every change of which screens are on: at least one real monitor stays on.
+    // (If no real monitor is connected at all, there's nothing better to keep, so any non-empty set is allowed.)
+    public static string WhyUnsafe(IEnumerable<Monitor> wanted, IEnumerable<Monitor> connected)
+    {
+        var w = wanted.ToList();
+        if (w.Count == 0) return "At least one screen has to stay on.";
+        if (!w.Any(m => !m.Headset) && connected.Any(m => !m.Headset))
+            return "Keep at least one monitor on. A VR headset alone doesn't count: you couldn't see Windows on it.";
+        return null;
     }
 
     static string GdiName(LUID adapter, uint sourceId)
@@ -100,7 +143,8 @@ static class Ccd
         foreach (var p in all)
         {
             if (p.target.targetAvailable == 0 || result.ContainsKey(TKey(p))) continue;
-            result[TKey(p)] = new Monitor { Adapter = p.target.adapterId, TargetId = p.target.id, X = int.MaxValue, Name = FriendlyName(p.target.adapterId, p.target.id) };
+            bool hs; string nm = FriendlyName(p.target.adapterId, p.target.id, out hs);
+            result[TKey(p)] = new Monitor { Adapter = p.target.adapterId, TargetId = p.target.id, X = int.MaxValue, Name = nm, Headset = hs };
         }
         foreach (var p in act)
         {
@@ -122,6 +166,7 @@ static class Ccd
                 case 4: m.Orientation = 3; break;
                 default: m.Orientation = 0; break;
             }
+            m.Connection = ConnectionName(p.target.outputTechnology);
         }
         var list = result.Values.ToList();
         foreach (var m in list)
@@ -133,7 +178,8 @@ static class Ccd
     public static void Apply(IEnumerable<Monitor> wanted)
     {
         var want = wanted.ToList();
-        if (want.Count == 0) throw new Exception("At least one monitor has to stay on.");
+        string unsafeWhy = WhyUnsafe(want, List());
+        if (unsafeWhy != null) throw new Exception(unsafeWhy);
         PATH[] all; MODE[] am; Query(QDC_ALL_PATHS, out all, out am);
         PATH[] act; MODE[] actModes; Query(QDC_ONLY_ACTIVE, out act, out actModes);
         var chosen = new List<PATH>(); var used = new HashSet<string>();
@@ -213,6 +259,24 @@ static class Ccd
         {
             try { SetDisplayConfig(0, null, 0, null, SDC_APPLY | 0x4 /*SDC_TOPOLOGY_EXTEND*/); } catch { }
         }
+    }
+
+    static string ConnectionName(uint t)
+    {
+        switch (t)
+        {
+            case 0: return "VGA"; case 4: return "DVI"; case 5: return "HDMI"; case 10: return "DisplayPort"; case 11: return "DisplayPort";
+            case 15: return "Wireless"; case 16: return "USB / dock"; case 0x80000000: return "built-in";
+            default: return null;
+        }
+    }
+
+    // Windows lists 59.94 Hz and friends as 59, 119, 143...; show them the way Windows Settings does.
+    public static string HzLabel(int hz)
+    {
+        if (new[] { 23, 29, 47, 59, 71, 89, 119, 143, 239 }.Contains(hz))
+            return ((hz + 1) / 1.001).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) + " Hz";
+        return hz + " Hz";
     }
 
     public static int DevModeSize() { return Marshal.SizeOf(typeof(DEVMODE)); }
@@ -552,6 +616,10 @@ class Popup : Form
     // Apply one change (or a set of them), then show the new state in place (or hand over to the 15 s box if that's on).
     void Do(Action change, Action revert)
     {
+        // Remember where the panel sits on its own monitor (by monitor, not by Windows' display number, which can change),
+        // so it comes back to the same spot even when Windows moves that monitor in the desktop layout.
+        string homeKey = here; Point rel = Point.Empty; int relAnchor = 0;
+        if (screen != null) { rel = new Point(Left - screen.Bounds.X, Top - screen.Bounds.Y); relAnchor = anchorY - screen.Bounds.Y; }
         busy = true; status = "";
         try { change(); }
         catch (Exception ex) { status = ex.Message; }
@@ -565,9 +633,17 @@ class Popup : Form
         {
             t.Stop(); t.Dispose();
             if (!Visible) { busy = false; return; }
-            var same = Screen.AllScreens.FirstOrDefault(x => screen != null && x.DeviceName == screen.DeviceName);
+            Screen same = null;
+            try
+            {
+                var home = Ccd.List().FirstOrDefault(m => m.Key == homeKey && m.Active && m.Gdi != null);
+                if (home != null) same = Screen.AllScreens.FirstOrDefault(x => x.DeviceName.Equals(home.Gdi, StringComparison.OrdinalIgnoreCase));
+            }
+            catch { }
             if (same == null) { busy = false; ShowOnCursorScreen(); return; }   // the panel's own screen was switched off
-            string keep = status; Reload(same); status = keep; Relayout();
+            string keep = status; Reload(same); status = keep;
+            Left = same.Bounds.X + rel.X; anchorY = same.Bounds.Y + relAnchor;
+            Relayout();
             Activate(); busy = false;
         };
         t.Start();
@@ -588,7 +664,8 @@ class Popup : Form
         ClearPending();
         Do(() =>
         {
-            if (wantOn.Count == 0) throw new Exception("At least one screen has to stay on.");
+            string why = Ccd.WhyUnsafe(wantOn, mons);
+            if (why != null) throw new Exception(why);
             if (on.Count > 0) { Ccd.Apply(wantOn); Thread.Sleep(1500); }
             var now = Ccd.List();
             Func<string, Ccd.Monitor> live = k => now.FirstOrDefault(x => x.Key == k && x.Active && x.Gdi != null);
@@ -628,7 +705,11 @@ class Popup : Form
         if (Staged)
         {
             bool v = !Want(m);
-            if (!v && mons.Count(Want) <= 1) { status = "At least one screen has to stay on."; Invalidate(); return; }
+            if (!v)
+            {
+                string why = Ccd.WhyUnsafe(mons.Where(x => x.Key != m.Key && Want(x)), mons);
+                if (why != null) { status = why; Invalidate(); return; }
+            }
             if (v == m.Active) pOn.Remove(m.Key); else pOn[m.Key] = v;
             if (!v && expanded == m.Key) expanded = null;
             if (!v && WantMain() == m.Key) pMain = null;
@@ -636,7 +717,8 @@ class Popup : Form
         }
         var before = Active(); string mk = MainKey();
         var want = m.Active ? before.Where(x => x.Key != m.Key).ToList() : before.Concat(new[] { m }).ToList();
-        if (want.Count == 0) { status = "At least one screen has to stay on."; Invalidate(); return; }
+        string why2 = Ccd.WhyUnsafe(want, mons);
+        if (why2 != null) { status = why2; Invalidate(); return; }
         if (m.Active && expanded == m.Key) expanded = null;
         Do(() => Ccd.Apply(want), () => Ccd.Restore(before, mk));
     }
@@ -644,6 +726,8 @@ class Popup : Form
     void SetOnly(Ccd.Monitor m)
     {
         if (m == null) { status = "Can't tell which screen this is."; Invalidate(); return; }
+        string why = Ccd.WhyUnsafe(new[] { m }, mons);
+        if (why != null) { status = why; Invalidate(); return; }
         if (Staged)
         {
             foreach (var x in mons) { if ((x.Key == m.Key) == x.Active) pOn.Remove(x.Key); else pOn[x.Key] = x.Key == m.Key; }
@@ -708,7 +792,7 @@ class Popup : Form
     {
         var cm = WantMode(m); if (cm == null) return;
         var rates = modes.Where(x => x[0] == cm[0] && x[1] == cm[1]).Select(x => x[2]).Distinct().OrderByDescending(x => x).ToList();
-        ShowMenu(r, rates.Select(x => x + " Hz").ToList(), rates.IndexOf(cm[2]), i => { if (rates[i] != cm[2]) SetMode(m, cm[0], cm[1], rates[i]); });
+        ShowMenu(r, rates.Select(x => Ccd.HzLabel(x)).ToList(), rates.IndexOf(cm[2]), i => { if (rates[i] != cm[2]) SetMode(m, cm[0], cm[1], rates[i]); });
     }
 
     void ToggleHdr(Ccd.Monitor m)
@@ -725,6 +809,8 @@ class Popup : Form
         {
             var want = mons.Where(m => grp.On.Contains(m.Name)).ToList();
             if (want.Count == 0) { status = "None of the screens in \"" + grp.Name + "\" are connected."; Invalidate(); return; }
+            string why = Ccd.WhyUnsafe(want, mons);
+            if (why != null) { status = why; Invalidate(); return; }
             foreach (var x in mons) { bool v = grp.On.Contains(x.Name); if (v == x.Active) pOn.Remove(x.Key); else pOn[x.Key] = v; }
             var mm = want.FirstOrDefault(x => x.Name == grp.Main);
             pMain = mm != null && !mm.Primary && want.Count > 1 ? mm.Key : null;
@@ -791,6 +877,8 @@ class Popup : Form
         string name = nameBox.Text.Trim();
         if (name.Length == 0) { status = "Give the group a name."; Relayout(); nameBox.Focus(); return; }
         if (editOn.Count == 0) { status = "Drag at least one screen into the group."; Relayout(); return; }
+        if (editOn.All(n => mons.Any(m => m.Name == n && m.Headset)))
+        { status = "Add at least one monitor. A VR headset alone doesn't count: you couldn't see Windows on it."; Relayout(); return; }
         Groups.Save(name, editOn, editOn.Count > 1 ? editMain : editOn[0], editOriginal);
         GoTo(0);
     }
@@ -946,7 +1034,9 @@ class Popup : Form
         else
         {
             sub.Add(m.Width + " × " + m.Height);
-            if (m.Key == expanded && curMode != null) sub.Add(curMode[2] + " Hz");
+            if (m.Key == expanded && curMode != null) sub.Add(Ccd.HzLabel(curMode[2]));
+            if (m.Connection != null) sub.Add(m.Connection);
+            if (m.Headset) sub.Add("VR headset");
             if (WantMain() == m.Key) sub.Add("main");
             if (m.Key == here) sub.Add("this screen");
         }
@@ -995,7 +1085,7 @@ class Popup : Form
 
         Label(g, "Refresh rate", r.X + 16, dy, pMode.ContainsKey(m.Key) && curMode != null && wm[2] != curMode[2]);
         var fr = new Rectangle(cx, dy + 4, cw, RowH - 8);
-        Dropdown(g, fr, wm != null ? wm[2] + " Hz" : "—", () => PickRefresh(mm, fr));
+        Dropdown(g, fr, wm != null ? Ccd.HzLabel(wm[2]) : "—", () => PickRefresh(mm, fr));
         dy += RowH;
 
         Label(g, "HDR", r.X + 16, dy, pHdr.ContainsKey(m.Key));
@@ -2150,7 +2240,8 @@ static class Program
                 case "--list":
                     foreach (var m in mons)
                         Console.WriteLine("{0,-22} {1,-4} {2,-8} {3,-14} {4}", m.Name, m.Active ? "ON" : "off", m.Primary ? "(main)" : "",
-                            m.Gdi, m.Active ? m.Width + "x" + m.Height + " at " + m.X + "," + m.Y + "  " + Ccd.Monitor.OrientationNames[m.Orientation] : "");
+                            m.Gdi, (m.Active ? m.Width + "x" + m.Height + " at " + m.X + "," + m.Y + "  " + Ccd.Monitor.OrientationNames[m.Orientation] : "") +
+                            (m.Connection != null ? "  " + m.Connection : "") + (m.Headset ? "  VR headset" : ""));
                     return 0;
                 case "--all": Ccd.Apply(mons); return 0;
                 case "--only":
