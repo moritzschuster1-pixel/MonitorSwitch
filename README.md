@@ -12,7 +12,7 @@ Turn individual monitors on and off, choose the main display, and rotate screens
 1. Download **[MonitorSwitch.exe](https://github.com/moritzschuster1-pixel/MonitorSwitch/releases/latest/download/MonitorSwitch.exe)** from the latest release.
 2. Double-click it and press **OK**.
 
-That's it — it installs for your user only (no admin rights), starts right away, and starts as soon as you sign in from then on (a per-user Task Scheduler task, so Windows doesn't hold it back the way it delays Startup-folder apps).
+That's it — it installs for your user only (no admin rights), starts right away, and starts with Windows from then on (turn that off in Settings).
 
 > Windows may show **"Windows protected your PC"** the first time, because the exe isn't code-signed. Click **More info → Run anyway**. If you'd rather not trust a downloaded exe, build it yourself from source — see below.
 
@@ -107,7 +107,8 @@ Everything it does, so you can judge it:
 - **No admin rights.** Runs as your normal user and never asks for elevation.
 - **What the installer writes** (all per-user, all removed by the uninstaller):
   - `%LOCALAPPDATA%\MonitorSwitch\MonitorSwitch.exe` (a copy of the downloaded exe), `positions.txt` (where you dragged the buttons), `prefs.txt` (your settings and the monitor setup you last kept, by monitor name), `groups.txt` (your groups) and `error.log` (only if something goes wrong; capped at 200 KB)
-  - A Task Scheduler task `MonitorSwitch` that starts it when you sign in (your user only, normal rights; if it can't be created, a Startup-folder shortcut is used instead)
+  - A `MonitorSwitch` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, so it starts when you sign in (the standard per-user startup entry; removed by Settings › Start with Windows and by the uninstaller, and only if it points at this program)
+  - Version 1.3.0 used a Task Scheduler task instead; 1.3.1 and later delete that task on install, but only if it starts this program
   - Start menu shortcuts (`Monitors`, `Uninstall Monitors`)
   - `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\MonitorSwitch`, so it appears in Settings > Apps
   - It removes the "downloaded from the internet" marker (`Zone.Identifier`) from the **installed copy only**, after you click OK. Without that, Windows would show a security prompt every time it starts with Windows. Your downloaded file is left untouched.

@@ -13,8 +13,8 @@ using System.Windows.Forms;
 
 [assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 [assembly: System.Reflection.AssemblyTitle("Monitors (MonitorSwitch)")]
-[assembly: System.Reflection.AssemblyVersion("1.3.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.3.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.3.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.1.0")]
 
 static class Ccd
 {
@@ -1737,7 +1737,7 @@ class HotkeyWindow : NativeWindow
 // Startup + Start menu shortcuts, and an entry in Settings > Apps (HKCU only).
 static class Installer
 {
-    public const string Version = "1.3.0";
+    public const string Version = "1.3.1";
     const string AppName = "Monitors (MonitorSwitch)";
     const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\MonitorSwitch";
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool DeleteFile(string path);
@@ -1774,7 +1774,7 @@ static class Installer
             ? "Update Monitors to version " + Version + "?"
             : "Install Monitors?\n\n" +
               "Adds a small button to every screen's taskbar for turning monitors on/off, picking the main display and rotating screens. " +
-              "No admin rights needed. It installs to your AppData folder, adds itself to Startup and the Start menu, " +
+              "No admin rights needed. It installs to your AppData folder, starts when you sign in, adds itself to the Start menu, " +
               "and lists itself under Settings > Apps.\n\n" +
               "Uninstall any time from Settings > Apps, or 'Uninstall Monitors' in the Start menu.";
         if (MessageBox.Show(msg, "Monitors " + Version, MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK) return 1;
@@ -1844,51 +1844,55 @@ static class Installer
         return 0;
     }
 
-    // Start at sign-in through a Task Scheduler task (runs right away; Startup-folder apps are held back by Windows
-    // for 10-30 s). Per-user task, no admin needed. Falls back to the Startup-folder shortcut if the task can't be made.
-    const string TaskName = "MonitorSwitch";
+    // Start at sign-in: Windows' standard per-user Run entry (HKCU\...\Run), like most apps.
+    // (1.3.0 used a Task Scheduler task created with schtasks.exe; Microsoft Defender's behaviour rules flag that pattern
+    // from an unsigned program, so it was dropped. An old task of ours is removed through the Task Scheduler API.)
+    const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run", RunName = "MonitorSwitch", OldTaskName = "MonitorSwitch";
+
     public static void SetStartup(bool on)
     {
-        if (!on)
+        RemoveOldTask();
+        TryDelete(StartupLnk);   // the pre-1.3 Startup-folder shortcut
+        using (var k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RunKey))
         {
-            Schtasks("/Delete /TN \"" + TaskName + "\" /F");
-            TryDelete(StartupLnk);
-            return;
+            if (on) k.SetValue(RunName, "\"" + Exe + "\" --background");
+            else
+            {
+                var v = k.GetValue(RunName) as string;   // only remove the entry if it is ours
+                if (v != null && v.IndexOf(Exe, StringComparison.OrdinalIgnoreCase) >= 0) k.DeleteValue(RunName, false);
+            }
         }
-        string user = System.Security.Principal.WindowsIdentity.GetCurrent().Name;
-        Func<string, string> esc = System.Security.SecurityElement.Escape;
-        string xml = "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n" +
-            "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">" +
-            "<RegistrationInfo><Description>Starts Monitors (MonitorSwitch) when you sign in.</Description></RegistrationInfo>" +
-            "<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>" + esc(user) + "</UserId></LogonTrigger></Triggers>" +
-            "<Principals><Principal id=\"Author\"><UserId>" + esc(user) + "</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>" +
-            "<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>" +
-            "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>false</StartWhenAvailable>" +
-            "<RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>" +
-            "<AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden><RunOnlyIfIdle>false</RunOnlyIfIdle>" +
-            "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>4</Priority></Settings>" +
-            "<Actions Context=\"Author\"><Exec><Command>" + esc(Exe) + "</Command><Arguments>--background</Arguments><WorkingDirectory>" + esc(Dir) + "</WorkingDirectory></Exec></Actions></Task>";
-        string tmp = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "MonitorSwitch-task-" + Guid.NewGuid().ToString("N") + ".xml");
-        bool ok = false;
-        try
-        {
-            System.IO.File.WriteAllText(tmp, xml, System.Text.Encoding.Unicode);
-            ok = Schtasks("/Create /TN \"" + TaskName + "\" /XML \"" + tmp + "\" /F") == 0;
-        }
-        catch { }
-        finally { TryDelete(tmp); }
-        if (ok) TryDelete(StartupLnk);
-        else Shortcut(StartupLnk, "--background", "Monitors");
     }
 
-    static int Schtasks(string args)
+    // Deletes the 1.3.0 sign-in task, but only if it starts our own installed exe.
+    static void RemoveOldTask()
     {
-        var p = Process.Start(new ProcessStartInfo(System.IO.Path.Combine(Environment.SystemDirectory, "schtasks.exe"), args)
-            { CreateNoWindow = true, UseShellExecute = false, WindowStyle = ProcessWindowStyle.Hidden, RedirectStandardOutput = true, RedirectStandardError = true });
-        p.StandardOutput.ReadToEnd(); p.StandardError.ReadToEnd();
-        if (!p.WaitForExit(15000)) { try { p.Kill(); } catch { } return -1; }
-        return p.ExitCode;
+        object svc = null, folder = null, task = null, def = null, actions = null, action = null;
+        try
+        {
+            var t = Type.GetTypeFromProgID("Schedule.Service"); if (t == null) return;
+            svc = Activator.CreateInstance(t);
+            Call(svc, "Connect", Type.Missing, Type.Missing, Type.Missing, Type.Missing);
+            folder = Call(svc, "GetFolder", "\\");
+            try { task = Call(folder, "GetTask", OldTaskName); } catch { return; }   // no such task
+            def = Prop(task, "Definition"); actions = Prop(def, "Actions");
+            if ((int)Prop(actions, "Count") != 1) return;
+            action = actions.GetType().InvokeMember("Item", System.Reflection.BindingFlags.GetProperty, null, actions, new object[] { 1 });
+            if ((int)Prop(action, "Type") != 0) return;                            // 0 = start a program
+            string path = ((string)Prop(action, "Path") ?? "").Trim().Trim('"');
+            if (string.Equals(System.IO.Path.GetFullPath(path), System.IO.Path.GetFullPath(Exe), StringComparison.OrdinalIgnoreCase))
+                Call(folder, "DeleteTask", OldTaskName, 0);
+        }
+        catch { }
+        finally
+        {
+            foreach (var o in new[] { action, actions, def, task, folder, svc })
+                if (o != null && Marshal.IsComObject(o)) try { Marshal.FinalReleaseComObject(o); } catch { }
+        }
     }
+
+    static object Call(object o, string name, params object[] args) { return o.GetType().InvokeMember(name, System.Reflection.BindingFlags.InvokeMethod, null, o, args); }
+    static object Prop(object o, string name) { return o.GetType().InvokeMember(name, System.Reflection.BindingFlags.GetProperty, null, o, null); }
 
     static void StopOthers()
     {
