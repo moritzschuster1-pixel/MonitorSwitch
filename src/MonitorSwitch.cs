@@ -1,6 +1,6 @@
 // MonitorSwitch - turn monitors on/off and pick the main display from any screen.
 // Open it: the button on every screen's taskbar, Win+Ctrl+M, the tray icon, or the Start menu.
-// CLI: --list | --group NAME | --only NAME | --set NAME1,NAME2 | --all | --primary NAME | --orient NAME ORIENTATION | --settings | --snapshot FILE.png [layout|settings|quick] [light]
+// CLI: --list | --group NAME | --only NAME | --set NAME1,NAME2 | --all | --primary NAME | --orient NAME ORIENTATION | --settings | --snapshot FILE.png [settings|open] [light]
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -366,278 +366,425 @@ static class Changes
     static void SaveQuiet() { try { Prefs.SaveCurrent(); } catch (Exception ex) { Log.Write(ex); } }
 }
 
+// The one panel. Page 0: arrangement map, a card per screen (click a card to open its settings in place),
+// groups, quick actions. Page 1: settings. Everything is drawn here in one style; choices open as themed menus.
 class Popup : Form
 {
-    static Color Bg { get { return Theme.Bg; } }
-    static Color Card { get { return Theme.Card; } }
-    static Color CardHover { get { return Theme.CardHover; } }
-    static Color Accent { get { return Theme.Accent; } }
-    static Color TextC { get { return Theme.TextC; } }
-    static Color Dim { get { return Theme.Dim; } }
-    static Color Off { get { return Theme.Off; } }
-    const int W = 380, Pad = 16, RowH = 58;
+    const int W = 400, Pad = 16, CardH = 60, RowH = 38, MapH = 100, CtlX = 132;
     static readonly Font FTitle = new Font("Segoe UI Semibold", 13f), FName = new Font("Segoe UI Semibold", 10.5f),
-        FSub = new Font("Segoe UI", 8.5f), FBtn = new Font("Segoe UI", 9.5f);
+        FSub = new Font("Segoe UI", 8.5f), FBtn = new Font("Segoe UI", 9f), FSec = new Font("Segoe UI Semibold", 8f),
+        FLabel = new Font("Segoe UI", 9.5f), FIcon = new Font("Segoe UI Symbol", 10f);
+    static int DetailsH { get { return 10 + 5 * RowH + 8; } }
 
     List<Ccd.Monitor> mons = new List<Ccd.Monitor>();
-    readonly HashSet<string> sel = new HashSet<string>();
-    int tab;              // 0 = Monitors, 1 = Layout, 2 = Settings
-    const int MapH = 150, OrientRowH = 70;
-    string main;          // key of the monitor that should be the main display
-    string here;          // key of the monitor the popup was opened on
+    int page;                 // 0 = screens, 1 = settings
+    string expanded;          // key of the screen whose card is open
+    string here;              // key of the screen the panel is on
     Screen screen;
     string status = "";
+    bool busy, menuOpen, anchorTop;
+    int anchorY;
+    int[] curMode; List<int[]> modes = new List<int[]>(); int hdr;   // details of the open card
     readonly List<Hit> hits = new List<Hit>();
     Point mouse = new Point(-1, -1);
 
-    class Hit { public Rectangle R; public Action Do; public Action RightDo; public string Id; }
+    class Hit { public Rectangle R; public Action Do, RightDo; }
 
     public Popup()
     {
         FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; TopMost = true; StartPosition = FormStartPosition.Manual;
-        BackColor = Bg; DoubleBuffered = true; Width = W; KeyPreview = true;
-        Theme.Changed += () => { BackColor = Bg; Invalidate(); };
-        Deactivate += (s, e) => Hide();
-        KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape) Hide(); if (e.KeyCode == Keys.Enter) Commit(); };
+        BackColor = Theme.Bg; DoubleBuffered = true; Width = W; KeyPreview = true;
+        Theme.Changed += () => { BackColor = Theme.Bg; Invalidate(); };
+        Deactivate += (s, e) => { if (!busy && !menuOpen) Hide(); };
+        KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape) { if (page == 1) GoTo(0); else Hide(); } };
         MouseMove += (s, e) => { mouse = e.Location; Invalidate(); };
         MouseLeave += (s, e) => { mouse = new Point(-1, -1); Invalidate(); };
         MouseClick += (s, e) =>
         {
             var h = hits.LastOrDefault(x => x.R.Contains(e.Location)); if (h == null) return;
             if (e.Button == MouseButtons.Right) { if (h.RightDo != null) h.RightDo(); }
-            else h.Do();
+            else if (h.Do != null) h.Do();
         };
-        MouseDoubleClick += (s, e) => { var h = hits.FirstOrDefault(x => x.Id != null && x.Id.StartsWith("row:") && x.R.Contains(e.Location));
-            if (h != null) { sel.Clear(); sel.Add(h.Id.Substring(4)); main = h.Id.Substring(4); Commit(); } };
     }
 
     protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.ClassStyle |= 0x20000; cp.ExStyle |= 0x80; return cp; } }
 
-    public void Reload(Screen on)
+    // ---------- opening, sizing, placing ----------
+
+    public bool ShowsScreen(string gdi)
     {
-        screen = on;
-        try { mons = Ccd.List(); status = ""; } catch (Exception ex) { mons = new List<Ccd.Monitor>(); status = ex.Message; }
-        sel.Clear(); foreach (var m in mons.Where(m => m.Active)) sel.Add(m.Key);
-        var p = mons.FirstOrDefault(m => m.Primary); main = p != null ? p.Key : null;
-        var h = mons.FirstOrDefault(m => m.Gdi != null && m.Gdi.Equals(on.DeviceName, StringComparison.OrdinalIgnoreCase)); here = h != null ? h.Key : null;
-        ResizeForTab();
-        Invalidate();
+        var m = mons.FirstOrDefault(x => x.Key == expanded);
+        return Visible && m != null && gdi != null && gdi.Equals(m.Gdi, StringComparison.OrdinalIgnoreCase);
     }
 
-    public void ShowLayoutTab() { tab = 1; ResizeForTab(); }
-    public void ShowSettingsTab() { tab = 2; ResizeForTab(); }
-
-    void ResizeForTab()
+    // Open on the screen under the mouse. expandGdi: open that screen's card straight away (taskbar arrow).
+    public void ShowOnCursorScreen(string expandGdi = null, int startPage = 0)
     {
-        int header = Pad + 34 + 36 + 22;
-        if (tab == 0) Height = header + mons.Count * (RowH + 8) + 8 + GroupRects().Item2 + 38 + 10 + 40 + 10 + 34 + 26 + Pad;
-        else if (tab == 2) Height = header + SettingRows().Count * (RowH + 8) + 26 + Pad;
-        else Height = header + MapH + 12 + mons.Count(m => m.Active) * (OrientRowH + 8) + 26 + Pad;
-    }
-
-    void SwitchTab(int t)
-    {
-        if (tab == t) return;
-        tab = t; status = "";
-        var bottom = Bottom; ResizeForTab();
-        Top = Math.Max(screen != null ? screen.WorkingArea.Top + 8 : 0, bottom - Height);   // grow upward, stay on screen
-        Invalidate();
-    }
-
-    public void ShowOnCursorScreen()
-    {
-        var cur = Cursor.Position;
-        var s = Screen.FromPoint(cur);
+        var cur = Cursor.Position; var s = Screen.FromPoint(cur);
+        page = startPage; status = ""; expanded = null;
         Reload(s);
+        if (expandGdi != null)
+        {
+            var m = mons.FirstOrDefault(x => x.Active && x.Gdi != null && x.Gdi.Equals(expandGdi, StringComparison.OrdinalIgnoreCase));
+            if (m != null) { expanded = m.Key; LoadDetails(); Measure(); }
+        }
         var wa = s.WorkingArea;
-        int x = Math.Max(wa.Left + 8, Math.Min(cur.X - Width / 2, wa.Right - Width - 8));
-        int y = Math.Max(wa.Top + 8, Math.Min(cur.Y - Height - 12, wa.Bottom - Height - 8));
-        if (cur.Y < wa.Top + wa.Height / 2) y = Math.Min(cur.Y + 12, wa.Bottom - Height - 8); // taskbar at top
-        Location = new Point(x, y);
+        anchorTop = cur.Y < wa.Top + wa.Height / 2;
+        anchorY = anchorTop ? Math.Max(wa.Top + 8, cur.Y + 12) : Math.Min(cur.Y - 12, wa.Bottom - 8);
+        Left = Math.Max(wa.Left + 8, Math.Min(cur.X - 30, wa.Right - Width - 8));
+        Reposition();
         Show(); Activate(); Win.SetForegroundWindow(Handle);
     }
 
-    protected override void OnPaint(PaintEventArgs e)
+    void Reload(Screen on)
     {
-        var g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias; hits.Clear();
-        using (var pen = new Pen(Theme.Border)) g.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
-        int y = Pad;
-        TextRenderer.DrawText(g, tab == 2 ? "Settings" : "Monitors", FTitle, new Point(Pad - 2, y), TextC);
-        DrawBtn(g, new Rectangle(W - Pad - 28, y + 2, 28, 28), "✕", false, "close", () => Hide());
-        DrawBtn(g, new Rectangle(W - Pad - 28 - 34, y + 2, 28, 28), "⚙", tab == 2, "settings-tab", () => SwitchTab(tab == 2 ? 0 : 2));
-        y += 34;
-        // tabs
-        int tw = (W - Pad * 2) / 2;
-        Tab(g, new Rectangle(Pad, y, tw, 30), "Monitors", tab == 0, () => SwitchTab(0));
-        Tab(g, new Rectangle(Pad + tw, y, tw, 30), "Layout & orientation", tab == 1, () => SwitchTab(1));
-        y += 36;
-        if (tab == 1) { PaintLayout(g, y); return; }
-        if (tab == 2) { PaintSettings(g, y); return; }
-        TextRenderer.DrawText(g, "Click to switch on/off, then Apply. Set main applies instantly.", FSub, new Point(Pad, y), Dim);
-        y += 22;
-
-        foreach (var m in mons)
-        {
-            var r = new Rectangle(Pad, y, W - Pad * 2, RowH);
-            bool on = sel.Contains(m.Key), hov = r.Contains(mouse);
-            using (var path = Round(r, 8)) using (var b = new SolidBrush(hov ? CardHover : Card)) g.FillPath(b, path);
-            if (on) using (var path = Round(new Rectangle(r.X, r.Y + 12, 4, r.Height - 24), 2)) using (var b = new SolidBrush(Accent)) g.FillPath(b, path);
-            var mk = m.Key;
-            hits.Add(new Hit { R = r, Id = "row:" + mk, Do = () => Toggle(mk) });
-
-            TextRenderer.DrawText(g, m.Name, FName, new Point(r.X + 14, r.Y + 8), on ? TextC : Dim);
-            var bits = new List<string>();
-            bits.Add(m.Active ? "On" : "Off");
-            if (m.Primary) bits.Add("main");
-            if (m.Key == here) bits.Add("this screen");
-            TextRenderer.DrawText(g, string.Join("  ·  ", bits), FSub, new Point(r.X + 14, r.Y + 32), Dim);
-
-            // switch
-            var sw = new Rectangle(r.Right - 56, r.Y + (RowH - 22) / 2, 42, 22);
-            using (var path = Round(sw, 11)) using (var b = new SolidBrush(on ? Accent : Off)) g.FillPath(b, path);
-            using (var b = new SolidBrush(on ? Theme.OnAccent : Theme.Knob)) g.FillEllipse(b, on ? sw.Right - 18 : sw.X + 4, sw.Y + 4, 14, 14);
-
-            // main-display pill (only for monitors that will be on)
-            if (on)
-            {
-                bool isMain = main == mk;
-                var pr = new Rectangle(sw.X - 74, r.Y + (RowH - 26) / 2, 64, 26);
-                Pill(g, pr, isMain ? "★ Main" : "Set main", isMain, () => { if (main != mk) { main = mk; Commit(); } });
-            }
-            // arrow: quick settings for this screen (resolution, refresh rate, orientation, HDR)
-            if (m.Active && m.Gdi != null)
-            {
-                var ar = new Rectangle(sw.X - 74 - 34, r.Y + (RowH - 26) / 2, 26, 26);
-                var gdi = m.Gdi; var rowScreen = RectangleToScreen(r);
-                Pill(g, ar, "▾", false, () => { Hide(); QuickMenu.Open(gdi, rowScreen); });
-            }
-            y += RowH + 8;
-        }
-        y += 8;
-
-        // Groups: saved sets of monitors (+ main display). Click applies, right-click deletes.
-        TextRenderer.DrawText(g, "Groups  ·  right-click a group to delete it", FSub, new Point(Pad, y), Dim);
-        var gl = GroupRects();
-        int gi = 0;
-        foreach (var gr in Groups.All)
-        {
-            var rr = gl.Item1[gi++]; rr.Offset(0, y);
-            var grp = gr; bool current = Groups.Matches(grp, mons);
-            Pill(g, rr, grp.Name, current, () => ApplyGroup(grp));
-            hits[hits.Count - 1].RightDo = () => DeleteGroup(grp);
-        }
-        var addR = gl.Item1[gi]; addR.Offset(0, y);
-        Pill(g, addR, "+ Save as group", false, SaveGroup);
-        y += gl.Item2;
-
-        int half = (W - Pad * 2 - 8) / 2;
-        DrawBtn(g, new Rectangle(Pad, y, half, 38), "All on", false, "all", () => { foreach (var m in mons) sel.Add(m.Key); Invalidate(); });
-        DrawBtn(g, new Rectangle(Pad + half + 8, y, half, 38), "Only this screen", false, "only", () =>
-        {
-            if (here == null) { status = "Can't tell which screen this is."; Invalidate(); return; }
-            sel.Clear(); sel.Add(here); main = here; Invalidate();
-        });
-        y += 38 + 10;
-        DrawBtn(g, new Rectangle(Pad, y, W - Pad * 2, 40), "Apply", true, "apply", Commit);
-        y += 40 + 10;
-        DrawBtn(g, new Rectangle(Pad, y, W - Pad * 2, 34), "Open Windows display settings on this screen", false, "settings", () =>
-        {
-            Hide(); var s = screen; new Thread(() => Win.OpenDisplaySettingsOn(s)) { IsBackground = true }.Start();
-        });
-        y += 34 + 6;
-        TextRenderer.DrawText(g, status, FSub, new Rectangle(Pad, y, W - Pad * 2, 20), Theme.Warn, TextFormatFlags.EndEllipsis);
+        screen = on;
+        try { mons = Ccd.List(); } catch (Exception ex) { mons = new List<Ccd.Monitor>(); status = ex.Message; }
+        var h = mons.FirstOrDefault(m => m.Gdi != null && m.Gdi.Equals(on.DeviceName, StringComparison.OrdinalIgnoreCase)); here = h != null ? h.Key : null;
+        if (expanded != null && !mons.Any(m => m.Key == expanded && m.Active)) expanded = null;
+        LoadDetails();
+        Measure();
+        Invalidate();
     }
 
-    // Pill positions for the groups area (relative to its top) and the area's total height.
-    Tuple<List<Rectangle>, int> GroupRects()
+    void LoadDetails()
     {
-        var list = new List<Rectangle>(); int x = Pad, y = 22, h = 28, maxW = W - Pad * 2;
-        var names = Groups.All.Select(gr => gr.Name).Concat(new[] { "+ Save as group" });
-        foreach (var n in names)
+        curMode = null; modes = new List<int[]>(); hdr = 0;
+        var m = mons.FirstOrDefault(x => x.Key == expanded);
+        if (m == null || m.Gdi == null) return;
+        try { curMode = Ccd.CurrentMode(m.Gdi); modes = Ccd.Modes(m.Gdi); hdr = Ccd.HdrState(m); } catch { }
+    }
+
+    void Measure() { Height = DoLayout(null); }
+
+    // Keep the edge nearest the mouse where it was, so opening a card grows the panel away from the taskbar.
+    void Reposition()
+    {
+        var wa = (Screen.AllScreens.FirstOrDefault(s => screen != null && s.DeviceName == screen.DeviceName) ?? Screen.FromControl(this)).WorkingArea;
+        int top = anchorTop ? anchorY : anchorY - Height;
+        Top = Math.Max(wa.Top + 8, Math.Min(top, wa.Bottom - Height - 8));
+        Left = Math.Max(wa.Left + 8, Math.Min(Left, wa.Right - Width - 8));
+    }
+
+    void GoTo(int p) { page = p; status = ""; Measure(); Reposition(); Invalidate(); }
+
+    void Expand(string key)
+    {
+        expanded = expanded == key ? null : key;
+        status = ""; LoadDetails(); Measure(); Reposition(); Invalidate();
+    }
+
+    // ---------- doing things ----------
+
+    // Apply one change, then show the new state in place (or hand over to the 15 s box if that's switched on).
+    void Do(Action change, Action revert)
+    {
+        busy = true; status = "";
+        try { change(); }
+        catch (Exception ex) { status = ex.Message; }
+        if (status == "")
         {
-            int w = Math.Min(maxW, TextRenderer.MeasureText(n, FSub).Width + 26);
-            if (x + w > Pad + maxW) { x = Pad; y += h + 6; }
-            list.Add(new Rectangle(x, y, w, h)); x += w + 6;
+            if (Prefs.Confirm) { busy = false; Hide(); Changes.Done(revert); return; }
+            Changes.Done(revert);
         }
-        return Tuple.Create(list, y + h + 12);
+        var t = new System.Windows.Forms.Timer { Interval = 800 };   // let Windows finish the change first
+        t.Tick += (s, e) =>
+        {
+            t.Stop(); t.Dispose();
+            if (!Visible) { busy = false; return; }
+            var same = Screen.AllScreens.FirstOrDefault(x => screen != null && x.DeviceName == screen.DeviceName);
+            if (same == null) { busy = false; ShowOnCursorScreen(); return; }   // the panel's own screen was switched off
+            string keep = status; Reload(same); status = keep; Measure(); Reposition(); Invalidate();
+            Activate(); busy = false;
+        };
+        t.Start();
+    }
+
+    List<Ccd.Monitor> Active() { return mons.Where(m => m.Active).ToList(); }
+    string MainKey() { var p = mons.FirstOrDefault(m => m.Primary); return p != null ? p.Key : null; }
+
+    void ToggleScreen(Ccd.Monitor m)
+    {
+        var before = Active(); string mk = MainKey();
+        var want = m.Active ? before.Where(x => x.Key != m.Key).ToList() : before.Concat(new[] { m }).ToList();
+        if (want.Count == 0) { status = "At least one screen has to stay on."; Invalidate(); return; }
+        if (m.Active && expanded == m.Key) expanded = null;
+        Do(() => Ccd.Apply(want), () => Ccd.Restore(before, mk));
+    }
+
+    void Only(Ccd.Monitor m)
+    {
+        if (m == null) { status = "Can't tell which screen this is."; Invalidate(); return; }
+        var before = Active(); string mk = MainKey();
+        if (before.Count == 1 && before[0].Key == m.Key) return;
+        Do(() => Ccd.Apply(new[] { m }), () => Ccd.Restore(before, mk));
+    }
+
+    void AllOn()
+    {
+        var before = Active(); string mk = MainKey();
+        if (mons.All(m => m.Active)) return;
+        Do(() => Ccd.Apply(mons), () => Ccd.Restore(before, mk));
+    }
+
+    void MakeMain(Ccd.Monitor m)
+    {
+        if (m.Primary) { status = "To change the main display, switch it on for another screen."; Invalidate(); return; }
+        string prev = MainKey(); string key = m.Key;
+        Do(() => Ccd.SetPrimary(key), () => { if (prev != null) try { Ccd.SetPrimary(prev); } catch { } });
+    }
+
+    void Rotate(Ccd.Monitor m, int o)
+    {
+        if (m.Orientation == o) return;
+        string g = m.Gdi; int prev = m.Orientation;
+        Do(() => { if (Ccd.SetOrientation(g, o)) status = "Windows will finish rotating this screen after a restart."; },
+           () => { try { Ccd.SetOrientation(g, prev); } catch { } });
+    }
+
+    void PickResolution(Ccd.Monitor m, Rectangle r)
+    {
+        if (curMode == null) return;
+        var sizes = modes.Select(x => new Size(x[0], x[1])).Distinct().OrderByDescending(x => x.Width * x.Height).ThenByDescending(x => x.Width).ToList();
+        int ow = curMode[0], oh = curMode[1], ohz = curMode[2]; string g = m.Gdi;
+        ShowMenu(r, sizes.Select(x => x.Width + " × " + x.Height).ToList(), sizes.FindIndex(x => x.Width == ow && x.Height == oh), i =>
+        {
+            var pick = sizes[i]; if (pick.Width == ow && pick.Height == oh) return;
+            var hzs = modes.Where(x => x[0] == pick.Width && x[1] == pick.Height).Select(x => x[2]).ToList();
+            int hz = hzs.Contains(ohz) ? ohz : hzs.DefaultIfEmpty(0).Max();
+            Do(() => Ccd.SetMode(g, pick.Width, pick.Height, hz), () => { try { Ccd.SetMode(g, ow, oh, ohz); } catch { } });
+        });
+    }
+
+    void PickRefresh(Ccd.Monitor m, Rectangle r)
+    {
+        if (curMode == null) return;
+        int ow = curMode[0], oh = curMode[1], ohz = curMode[2]; string g = m.Gdi;
+        var rates = modes.Where(x => x[0] == ow && x[1] == oh).Select(x => x[2]).Distinct().OrderByDescending(x => x).ToList();
+        ShowMenu(r, rates.Select(x => x + " Hz").ToList(), rates.IndexOf(ohz), i =>
+        {
+            int hz = rates[i]; if (hz == ohz) return;
+            Do(() => Ccd.SetMode(g, ow, oh, hz), () => { try { Ccd.SetMode(g, ow, oh, ohz); } catch { } });
+        });
+    }
+
+    void ToggleHdr(Ccd.Monitor m)
+    {
+        bool on = hdr == 2; var mm = m;
+        Do(() => Ccd.SetHdr(mm, !on), () => { try { Ccd.SetHdr(mm, on); } catch { } });
     }
 
     void ApplyGroup(Groups.Group grp)
     {
-        try { Hide(); Groups.Apply(grp); }
-        catch (Exception ex) { status = ex.Message; Show(); Invalidate(); }
-    }
-
-    void DeleteGroup(Groups.Group grp)
-    {
-        Hide();
-        if (MessageBox.Show("Delete the group \"" + grp.Name + "\"?", "Monitors", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) == DialogResult.OK)
-            Groups.Remove(grp.Name);
+        if (Groups.Matches(grp, mons)) return;
+        Action revert = null;
+        Do(() => { revert = Groups.Apply(grp); }, () => { if (revert != null) revert(); });
     }
 
     void SaveGroup()
     {
-        // Saves what the switches show right now (applied or not) plus the main display.
-        var on = mons.Where(m => sel.Contains(m.Key)).Select(m => m.Name).ToList();
-        var mm = mons.FirstOrDefault(m => m.Key == main);
-        string mainName = mm != null && sel.Contains(mm.Key) ? mm.Name : null;
-        var scr = screen;
+        var on = Active().Select(m => m.Name).ToList();
+        var pm = mons.FirstOrDefault(m => m.Primary);
+        string mainName = pm != null && pm.Active ? pm.Name : null;
         Hide();
-        string name = NameDialog.Ask("Save as group", string.Join(" + ", on) + (mainName != null && on.Count > 1 ? "  (main: " + mainName + ")" : ""), scr);
-        if (string.IsNullOrWhiteSpace(name)) return;
-        Groups.Save(name, on, mainName);
+        string name = NameDialog.Ask("Save as group", string.Join(" + ", on) + (mainName != null && on.Count > 1 ? "   ·   main: " + mainName : ""), screen);
+        if (!string.IsNullOrWhiteSpace(name)) Groups.Save(name, on, mainName);
         ShowOnCursorScreen();
     }
 
-    void Tab(Graphics g, Rectangle r, string text, bool active, Action a)
+    void DeleteGroup(Groups.Group grp)
     {
-        bool hov = r.Contains(mouse);
-        if (active || hov) using (var b = new SolidBrush(active ? Card : Theme.TabHover)) g.FillRectangle(b, r);
-        if (active) using (var b = new SolidBrush(Accent)) g.FillRectangle(b, r.X + 12, r.Bottom - 3, r.Width - 24, 3);
-        TextRenderer.DrawText(g, text, FBtn, r, active ? TextC : Dim, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-        hits.Add(new Hit { R = r, Do = a, Id = "tab" });
+        ShowMenu(new Rectangle(mouse.X, mouse.Y, 1, 1), new List<string> { "Delete \"" + grp.Name + "\"" }, -1, i =>
+        {
+            Groups.Remove(grp.Name); Measure(); Reposition(); Invalidate();
+        });
     }
 
-    void PaintLayout(Graphics g, int y)
+    // A themed drop-down list under r (client coordinates).
+    void ShowMenu(Rectangle r, List<string> items, int selected, Action<int> pick)
     {
-        TextRenderer.DrawText(g, "How Windows has your screens arranged (read live).", FSub, new Point(Pad, y), Dim);
-        y += 22;
+        if (items.Count == 0) return;
+        var cms = new ContextMenuStrip { Renderer = new ThemedRenderer(), ShowImageMargin = false, ShowCheckMargin = selected >= 0, Font = FLabel };
+        for (int i = 0; i < items.Count; i++)
+        {
+            int ii = i;
+            var it = new ToolStripMenuItem(items[i]) { Checked = i == selected, Padding = new Padding(4, 3, 4, 3) };
+            it.Click += (s, e) => pick(ii);
+            cms.Items.Add(it);
+        }
+        cms.MinimumSize = new Size(Math.Max(r.Width, 10), 0);
+        cms.Closed += (s, e) => BeginInvoke((Action)(() =>
+        {
+            menuOpen = false;
+            if (!busy && Visible && Form.ActiveForm != this) Hide();
+        }));
+        menuOpen = true;
+        cms.Show(this, new Point(r.X, r.Bottom + 2));
+    }
+
+    // ---------- drawing ----------
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias;
+        DoLayout(g);
+        using (var pen = new Pen(Theme.Border)) g.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+    }
+
+    // Lays out the page; draws it when g is given. Returns the height it needs.
+    int DoLayout(Graphics g)
+    {
+        hits.Clear();
+        int y = Pad;
+        if (page == 1) return LayoutSettings(g, y);
+
+        y = Header(g, y, "Monitors", false);
+
+        // arrangement map
         var act = mons.Where(m => m.Active && m.Width > 0).ToList();
         var map = new Rectangle(Pad, y, W - Pad * 2, MapH);
-        using (var path = Round(map, 8)) using (var b = new SolidBrush(Theme.Sunken)) g.FillPath(b, path);
+        Fill(g, map, Theme.Sunken, 8);
         if (act.Count > 0)
         {
             int minX = act.Min(m => m.X), minY = act.Min(m => m.Y), maxX = act.Max(m => m.X + m.Width), maxY = act.Max(m => m.Y + m.Height);
-            float sc = Math.Min((map.Width - 24f) / Math.Max(1, maxX - minX), (map.Height - 24f) / Math.Max(1, maxY - minY));
+            float sc = Math.Min((map.Width - 24f) / Math.Max(1, maxX - minX), (map.Height - 20f) / Math.Max(1, maxY - minY));
             float ox = map.X + (map.Width - (maxX - minX) * sc) / 2, oy = map.Y + (map.Height - (maxY - minY) * sc) / 2;
             foreach (var m in act)
             {
-                var r = new Rectangle((int)(ox + (m.X - minX) * sc) + 2, (int)(oy + (m.Y - minY) * sc) + 2, (int)(m.Width * sc) - 4, (int)(m.Height * sc) - 4);
-                bool isHere = m.Key == here;
-                using (var b = new SolidBrush(isHere ? Theme.AccentSoft : Card)) g.FillRectangle(b, r);
-                using (var pen = new Pen(m.Primary ? Accent : Theme.Line, m.Primary ? 2 : 1)) g.DrawRectangle(pen, r);
-                var label = m.Name + "\n" + m.Width + "×" + m.Height + (m.Primary ? "\n★ main" : "");
-                TextRenderer.DrawText(g, label, FSub, r, TextC, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak);
+                var r = new Rectangle((int)(ox + (m.X - minX) * sc) + 3, (int)(oy + (m.Y - minY) * sc) + 3, (int)(m.Width * sc) - 6, (int)(m.Height * sc) - 6);
+                bool open = m.Key == expanded, hov = r.Contains(mouse);
+                if (g != null)
+                {
+                    Fill(g, r, open ? Theme.AccentSoft : hov ? Theme.CardHover : Theme.Card, 4);
+                    using (var gp = Round(r, 4)) using (var pen = new Pen(open || m.Primary ? Theme.Accent : Theme.Line, m.Primary ? 2f : 1f)) g.DrawPath(pen, gp);
+                    TextRenderer.DrawText(g, (m.Primary ? "★ " : "") + m.Name + (m.Key == here ? "\n(this screen)" : ""), FSub, r, Theme.TextC,
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+                }
+                var mk = m.Key;
+                hits.Add(new Hit { R = r, Do = () => Expand(mk) });
             }
         }
-        y += MapH + 12;
+        y += MapH + 18;
 
-        foreach (var m in act)
+        // screens
+        Section(g, "SCREENS", y); y += 22;
+        foreach (var m in mons) y = Card(g, m, y) + 8;
+        y += 8;
+
+        // groups
+        Section(g, "GROUPS", y);
+        var add = new Rectangle(W - Pad - 120, y - 4, 120, 22);
+        LinkText(g, add, "+ Save current", SaveGroup);
+        y += 24;
+        if (Groups.All.Count == 0)
         {
-            var r = new Rectangle(Pad, y, W - Pad * 2, OrientRowH);
-            using (var path = Round(r, 8)) using (var b = new SolidBrush(Card)) g.FillPath(b, path);
-            TextRenderer.DrawText(g, m.Name + (m.Key == here ? "  ·  this screen" : ""), FName, new Point(r.X + 12, r.Y + 6), TextC);
-            int segW = (r.Width - 24) / 4;
-            string[] shortNames = { "Landscape", "Portrait", "Land. flip", "Port. flip" };
-            for (int o = 0; o < 4; o++)
-            {
-                var sr = new Rectangle(r.X + 12 + o * segW, r.Y + 32, segW - 4, 28);
-                int oo = o; var mm = m;
-                Pill(g, sr, shortNames[o], m.Orientation == o, () => SetOrientation(mm, oo));
-            }
-            y += OrientRowH + 8;
+            if (g != null) TextRenderer.DrawText(g, "Save the screens you have on now as a group, then switch back to it in one click. Right-click a group to delete it.",
+                FSub, new Rectangle(Pad, y, W - Pad * 2, 34), Theme.Dim, TextFormatFlags.WordBreak);
+            y += 38;
         }
-        TextRenderer.DrawText(g, status, FSub, new Rectangle(Pad, y, W - Pad * 2, 20), Theme.Warn, TextFormatFlags.EndEllipsis);
+        else
+        {
+            int x = Pad, rowY = y, h = 30, maxR = W - Pad;
+            foreach (var gr in Groups.All)
+            {
+                int w = Math.Min(W - Pad * 2, TextRenderer.MeasureText(gr.Name, FBtn).Width + 28);
+                if (x + w > maxR) { x = Pad; rowY += h + 8; }
+                var r = new Rectangle(x, rowY, w, h); var grp = gr;
+                Chip(g, r, gr.Name, Groups.Matches(gr, mons), () => ApplyGroup(grp));
+                hits[hits.Count - 1].RightDo = () => DeleteGroup(grp);
+                x += w + 8;
+            }
+            y = rowY + h + 10;
+        }
+
+        // footer
+        y += 4;
+        if (g != null) using (var pen = new Pen(Theme.Border)) g.DrawLine(pen, Pad, y, W - Pad, y);
+        y += 12;
+        int third = (W - Pad * 2 - 16) / 3;
+        var hereMon = mons.FirstOrDefault(m => m.Key == here);
+        Button(g, new Rectangle(Pad, y, third, 34), "All on", false, AllOn);
+        Button(g, new Rectangle(Pad + third + 8, y, third, 34), "Only this screen", false, () => Only(hereMon));
+        Button(g, new Rectangle(Pad + (third + 8) * 2, y, third, 34), "Windows settings", false, () =>
+        {
+            Hide(); var s = screen; new Thread(() => Win.OpenDisplaySettingsOn(s)) { IsBackground = true }.Start();
+        });
+        y += 34;
+        y = Status(g, y);
+        return y + Pad;
+    }
+
+    int Card(Graphics g, Ccd.Monitor m, int y)
+    {
+        bool open = m.Key == expanded && m.Active;
+        var r = new Rectangle(Pad, y, W - Pad * 2, CardH + (open ? DetailsH : 0));
+        var head = new Rectangle(r.X, r.Y, r.Width, CardH);
+        bool hov = head.Contains(mouse) && m.Active;
+        Fill(g, r, hov && !open ? Theme.CardHover : Theme.Card, 8);
+        if (g != null && open) using (var gp = Round(r, 8)) using (var pen = new Pen(Theme.Border)) g.DrawPath(pen, gp);
+        if (g != null && m.Active) using (var b = new SolidBrush(Theme.Accent)) g.FillRectangle(b, r.X, y + 16, 3, CardH - 32);
+
+        var sub = new List<string>();
+        if (!m.Active) sub.Add("Off");
+        else
+        {
+            sub.Add(m.Width + " × " + m.Height);
+            var cm = m.Key == expanded && curMode != null ? curMode : null;
+            if (cm != null) sub.Add(cm[2] + " Hz");
+            if (m.Primary) sub.Add("main");
+            if (m.Key == here) sub.Add("this screen");
+        }
+        if (g != null)
+        {
+            TextRenderer.DrawText(g, m.Name, FName, new Point(r.X + 16, y + 10), m.Active ? Theme.TextC : Theme.Dim, TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(g, string.Join("  ·  ", sub), FSub, new Point(r.X + 16, y + 34), Theme.Dim, TextFormatFlags.NoPrefix);
+        }
+        var mk = m.Key; var mm = m;
+        if (m.Active) hits.Add(new Hit { R = head, Do = () => Expand(mk) });
+
+        var sw = new Rectangle(r.Right - 16 - 42, y + (CardH - 22) / 2, 42, 22);
+        Switch(g, sw, m.Active, () => ToggleScreen(mm));
+        if (m.Active)
+        {
+            var cr = new Rectangle(sw.X - 12 - 28, y + (CardH - 28) / 2, 28, 28);
+            if (g != null)
+            {
+                if (cr.Contains(mouse) || open) Fill(g, cr, Theme.CardHover, 14);
+                Chevron(g, new Point(cr.X + 14, cr.Y + 14), open ? 1 : 0, Theme.TextC);
+            }
+            hits.Add(new Hit { R = cr, Do = () => Expand(mk) });
+        }
+        if (!open) return y + CardH;
+
+        // details, inside the same card
+        int dy = y + CardH;
+        if (g != null) using (var pen = new Pen(Theme.Border)) g.DrawLine(pen, r.X + 16, dy, r.Right - 16, dy);
+        dy += 10;
+        int cx = r.X + CtlX, cw = r.Right - 16 - cx;
+
+        Label(g, "Main display", r.X + 16, dy);
+        Switch(g, new Rectangle(r.Right - 16 - 42, dy + (RowH - 22) / 2, 42, 22), m.Primary, () => MakeMain(mm));
+        dy += RowH;
+
+        Label(g, "Rotation", r.X + 16, dy);
+        string[] rot = { "0°", "90°", "180°", "270°" };
+        Segmented(g, new Rectangle(cx, dy + 4, cw, RowH - 8), rot, m.Orientation, o => Rotate(mm, o));
+        dy += RowH;
+
+        Label(g, "Resolution", r.X + 16, dy);
+        var rr = new Rectangle(cx, dy + 4, cw, RowH - 8);
+        Dropdown(g, rr, curMode != null ? curMode[0] + " × " + curMode[1] : "—", () => PickResolution(mm, rr));
+        dy += RowH;
+
+        Label(g, "Refresh rate", r.X + 16, dy);
+        var fr = new Rectangle(cx, dy + 4, cw, RowH - 8);
+        Dropdown(g, fr, curMode != null ? curMode[2] + " Hz" : "—", () => PickRefresh(mm, fr));
+        dy += RowH;
+
+        Label(g, "HDR", r.X + 16, dy);
+        if (hdr == 0) { if (g != null) TextRenderer.DrawText(g, "Not supported", FSub, new Rectangle(cx, dy, cw, RowH), Theme.Dim, TextFormatFlags.Right | TextFormatFlags.VerticalCenter); }
+        else Switch(g, new Rectangle(r.Right - 16 - 42, dy + (RowH - 22) / 2, 42, 22), hdr == 2, () => ToggleHdr(mm));
+        return r.Bottom;
     }
 
     class Setting { public string Name, Sub; public Func<bool> Get; public Action<bool> Set; }
@@ -646,121 +793,229 @@ class Popup : Form
     {
         return new List<Setting>
         {
+            new Setting { Name = "Light mode", Sub = "Light colours for the panel, menus and buttons",
+                Get = () => Prefs.Light, Set = v => { Prefs.Light = v; Prefs.Save(); Theme.Set(v); } },
+            new Setting { Name = "Start with Windows", Sub = Installer.RunningInstalled ? "Starts the moment you sign in" : "Only for the installed copy",
+                Get = () => Prefs.Startup, Set = v => { Prefs.Startup = v; Prefs.Save(); if (Installer.RunningInstalled) Installer.SetStartup(v); } },
+            new Setting { Name = "Restore my setup after sleep", Sub = "Puts your screens back if Windows reshuffles them",
+                Get = () => Prefs.RestoreAfterSleep, Set = v => { Prefs.RestoreAfterSleep = v; Prefs.Save(); } },
             new Setting { Name = "Ask before keeping changes", Sub = "15-second undo box after every change",
                 Get = () => Prefs.Confirm, Set = v => { Prefs.Confirm = v; Prefs.Save(); } },
-            new Setting { Name = "Light mode", Sub = "Light colours for the panel and buttons",
-                Get = () => Prefs.Light, Set = v => { Prefs.Light = v; Prefs.Save(); Theme.Set(v); } },
-            new Setting { Name = "Restore my setup after sleep", Sub = "Puts your kept setup back after wake / sign-in",
-                Get = () => Prefs.RestoreAfterSleep, Set = v => { Prefs.RestoreAfterSleep = v; Prefs.Save(); } },
-            new Setting { Name = "Start with Windows", Sub = Installer.RunningInstalled ? "Starts as soon as you sign in" : "Only for the installed copy",
-                Get = () => Prefs.Startup, Set = v => { Prefs.Startup = v; Prefs.Save(); if (Installer.RunningInstalled) Installer.SetStartup(v); } },
         };
     }
 
-    void PaintSettings(Graphics g, int y)
+    int LayoutSettings(Graphics g, int y)
     {
-        TextRenderer.DrawText(g, "Monitors " + Installer.Version, FSub, new Point(Pad, y), Dim);
-        y += 22;
+        y = Header(g, y, "Settings", true);
         foreach (var st in SettingRows())
         {
-            var r = new Rectangle(Pad, y, W - Pad * 2, RowH);
-            bool on = st.Get(), hov = r.Contains(mouse);
-            using (var path = Round(r, 8)) using (var b = new SolidBrush(hov ? CardHover : Card)) g.FillPath(b, path);
-            TextRenderer.DrawText(g, st.Name, FName, new Point(r.X + 14, r.Y + 8), TextC);
-            TextRenderer.DrawText(g, st.Sub, FSub, new Point(r.X + 14, r.Y + 32), Dim);
-            var sw = new Rectangle(r.Right - 56, r.Y + (RowH - 22) / 2, 42, 22);
-            using (var path = Round(sw, 11)) using (var b = new SolidBrush(on ? Accent : Off)) g.FillPath(b, path);
-            using (var b = new SolidBrush(on ? Theme.OnAccent : Theme.Knob)) g.FillEllipse(b, on ? sw.Right - 18 : sw.X + 4, sw.Y + 4, 14, 14);
-            var s = st;
-            hits.Add(new Hit { R = r, Id = "setting", Do = () =>
+            var r = new Rectangle(Pad, y, W - Pad * 2, CardH);
+            Fill(g, r, r.Contains(mouse) ? Theme.CardHover : Theme.Card, 8);
+            if (g != null)
             {
-                try { s.Set(!s.Get()); status = ""; } catch (Exception ex) { status = ex.Message; }
-                Invalidate();
-            } });
-            y += RowH + 8;
+                TextRenderer.DrawText(g, st.Name, FName, new Point(r.X + 16, y + 10), Theme.TextC);
+                TextRenderer.DrawText(g, st.Sub, FSub, new Point(r.X + 16, y + 34), Theme.Dim);
+            }
+            var s = st;
+            Action flip = () => { try { s.Set(!s.Get()); status = ""; } catch (Exception ex) { status = ex.Message; } Invalidate(); };
+            hits.Add(new Hit { R = r, Do = flip });
+            Switch(g, new Rectangle(r.Right - 16 - 42, y + (CardH - 22) / 2, 42, 22), st.Get(), flip);
+            y += CardH + 8;
         }
-        TextRenderer.DrawText(g, status, FSub, new Rectangle(Pad, y, W - Pad * 2, 20), Theme.Warn, TextFormatFlags.EndEllipsis);
+        if (g != null) TextRenderer.DrawText(g, "Monitors " + Installer.Version + "   ·   Win+Ctrl+M opens this panel", FSub, new Point(Pad, y + 4), Theme.Dim);
+        y += 24;
+        y = Status(g, y);
+        return y + Pad - 4;
     }
 
-    void SetOrientation(Ccd.Monitor m, int orientation)
+    // ---------- building blocks (one look everywhere) ----------
+
+    int Header(Graphics g, int y, string title, bool back)
     {
-        if (m.Orientation == orientation) return;
-        int previous = m.Orientation; string gdi = m.Gdi;
-        try
+        int tx = Pad - 2;
+        if (back)
         {
-            bool restartNeeded = Ccd.SetOrientation(gdi, orientation);
-            Hide();
-            Changes.Done(() => { try { Ccd.SetOrientation(gdi, previous); } catch { } });
-            if (restartNeeded) MessageBox.Show("Windows will finish rotating this screen after a restart.", "Monitors");
+            var br = new Rectangle(Pad - 4, y, 28, 28);
+            if (g != null) { if (br.Contains(mouse)) Fill(g, br, Theme.CardHover, 6); Chevron(g, new Point(br.X + 14, br.Y + 14), 2, Theme.TextC); }
+            hits.Add(new Hit { R = br, Do = () => GoTo(0) });
+            tx = Pad + 30;
         }
-        catch (Exception ex) { status = ex.Message; Invalidate(); }
+        if (g != null) TextRenderer.DrawText(g, title, FTitle, new Point(tx, y), Theme.TextC);
+        IconButton(g, new Rectangle(W - Pad - 28, y, 28, 28), "✕", () => Hide());
+        if (!back) IconButton(g, new Rectangle(W - Pad - 28 - 34, y, 28, 28), "⚙", () => GoTo(1));
+        return y + 28 + 16;
     }
 
-    void Toggle(string key)
+    void Section(Graphics g, string text, int y)
     {
-        if (sel.Contains(key)) { if (sel.Count > 1) sel.Remove(key); else status = "At least one monitor has to stay on."; }
-        else sel.Add(key);
-        if (main == null || !sel.Contains(main)) main = sel.Contains(here ?? "") ? here : sel.FirstOrDefault();
-        Invalidate();
+        if (g != null) TextRenderer.DrawText(g, text, FSec, new Point(Pad + 2, y), Theme.Dim);
     }
 
-    void Commit()
+    void Label(Graphics g, string text, int x, int y)
     {
-        var want = mons.Where(m => sel.Contains(m.Key)).ToList();
-        var before = mons.Where(m => m.Active).ToList();
-        var beforeMain = mons.FirstOrDefault(m => m.Primary);
-        string beforeMainKey = beforeMain != null ? beforeMain.Key : null;
-        bool topologyChanges = mons.Any(m => m.Active != sel.Contains(m.Key));
-        bool mainChanges = main != null && want.Count > 1 && beforeMainKey != main;
-        if (!topologyChanges && !mainChanges) { Hide(); return; }
-        bool changed = false;
-        try
-        {
-            if (topologyChanges) { changed = true; Ccd.Apply(want); Thread.Sleep(1500); }
-            if (mainChanges) { changed = true; Ccd.SetPrimary(main); }
-        }
-        catch (Exception ex) { status = ex.Message; }
-        // Even if a step failed half-way, something may have changed: always offer the 15 s revert.
-        if (changed)
-        {
-            if (Prefs.Confirm) { Hide(); KeepDialog.Ask(() => Ccd.Restore(before, beforeMainKey), Prefs.SaveCurrent); }
-            else { Changes.Done(null); if (status == "") Hide(); else Invalidate(); }
-        }
-        else Invalidate();
+        if (g != null) TextRenderer.DrawText(g, text, FLabel, new Rectangle(x, y, CtlX - 16, RowH), Theme.TextC, TextFormatFlags.VerticalCenter);
     }
 
-    void DrawBtn(Graphics g, Rectangle r, string text, bool primary, string id, Action a)
+    void LinkText(Graphics g, Rectangle r, string text, Action a)
     {
-        bool hov = r.Contains(mouse);
-        var c = primary ? (hov ? Theme.AccentHover : Accent) : (hov ? CardHover : Card);
-        using (var path = Round(r, 6)) using (var b = new SolidBrush(c)) g.FillPath(b, path);
-        TextRenderer.DrawText(g, text, FBtn, r, primary ? Theme.OnAccent : TextC, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
-        hits.Add(new Hit { R = r, Do = a, Id = id });
+        if (g != null) TextRenderer.DrawText(g, text, FBtn, r, r.Contains(mouse) ? Theme.AccentHover : Theme.Accent, TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
+        hits.Add(new Hit { R = r, Do = a });
     }
 
-    void Pill(Graphics g, Rectangle r, string text, bool active, Action a)
+    void IconButton(Graphics g, Rectangle r, string glyph, Action a)
     {
-        bool hov = r.Contains(mouse);
-        using (var path = Round(r, 13))
+        if (g != null)
         {
-            if (active) using (var b = new SolidBrush(Theme.AccentSoft)) g.FillPath(b, path);
-            else if (hov) using (var b = new SolidBrush(CardHover)) g.FillPath(b, path);
-            using (var pen = new Pen(active ? Accent : Theme.Line)) g.DrawPath(pen, path);
+            if (r.Contains(mouse)) Fill(g, r, Theme.CardHover, 6);
+            TextRenderer.DrawText(g, glyph, FIcon, r, Theme.TextC, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
         }
-        if (text == "▾")   // drawn chevron: the font glyph is tiny
+        hits.Add(new Hit { R = r, Do = a });
+    }
+
+    void Button(Graphics g, Rectangle r, string text, bool primary, Action a)
+    {
+        if (g != null)
         {
-            int cx = r.X + r.Width / 2, cy = r.Y + r.Height / 2;
-            using (var pen = new Pen(TextC, 1.8f)) g.DrawLines(pen, new[] { new Point(cx - 5, cy - 2), new Point(cx, cy + 3), new Point(cx + 5, cy - 2) });
+            bool hov = r.Contains(mouse);
+            Fill(g, r, primary ? (hov ? Theme.AccentHover : Theme.Accent) : (hov ? Theme.CardHover : Theme.Card), 6);
+            TextRenderer.DrawText(g, text, FBtn, r, primary ? Theme.OnAccent : Theme.TextC, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
         }
-        else TextRenderer.DrawText(g, text, FSub, r, active ? Accent : TextC, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
-        hits.Add(new Hit { R = r, Do = a, Id = "pill" });
+        hits.Add(new Hit { R = r, Do = a });
+    }
+
+    void Chip(Graphics g, Rectangle r, string text, bool active, Action a)
+    {
+        if (g != null)
+        {
+            bool hov = r.Contains(mouse);
+            Fill(g, r, active ? Theme.AccentSoft : hov ? Theme.CardHover : Theme.Card, r.Height / 2);
+            using (var gp = Round(r, r.Height / 2)) using (var pen = new Pen(active ? Theme.Accent : Theme.Line)) g.DrawPath(pen, gp);
+            TextRenderer.DrawText(g, text, FBtn, r, active ? Theme.Accent : Theme.TextC, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+        }
+        hits.Add(new Hit { R = r, Do = a });
+    }
+
+    void Switch(Graphics g, Rectangle sw, bool on, Action a)
+    {
+        if (g != null)
+        {
+            Fill(g, sw, on ? Theme.Accent : Theme.Off, sw.Height / 2);
+            using (var b = new SolidBrush(on ? Theme.OnAccent : Theme.Knob)) g.FillEllipse(b, on ? sw.Right - 18 : sw.X + 4, sw.Y + 4, 14, 14);
+        }
+        hits.Add(new Hit { R = Rectangle.Inflate(sw, 4, 6), Do = a });
+    }
+
+    void Segmented(Graphics g, Rectangle r, string[] parts, int selected, Action<int> pick)
+    {
+        int w = r.Width / parts.Length;
+        if (g != null)
+        {
+            Fill(g, r, Theme.Sunken, 6);
+            using (var gp = Round(r, 6)) using (var pen = new Pen(Theme.Line)) g.DrawPath(pen, gp);
+        }
+        for (int i = 0; i < parts.Length; i++)
+        {
+            var sr = new Rectangle(r.X + i * w, r.Y, i == parts.Length - 1 ? r.Right - (r.X + i * w) : w, r.Height);
+            if (g != null)
+            {
+                var inner = Rectangle.Inflate(sr, -2, -2);
+                if (i == selected) { Fill(g, inner, Theme.AccentSoft, 5); using (var gp = Round(inner, 5)) using (var pen = new Pen(Theme.Accent)) g.DrawPath(pen, gp); }
+                else if (sr.Contains(mouse)) Fill(g, inner, Theme.CardHover, 5);
+                TextRenderer.DrawText(g, parts[i], FBtn, sr, i == selected ? Theme.Accent : Theme.TextC, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            }
+            int ii = i;
+            hits.Add(new Hit { R = sr, Do = () => pick(ii) });
+        }
+    }
+
+    void Dropdown(Graphics g, Rectangle r, string text, Action a)
+    {
+        if (g != null)
+        {
+            Fill(g, r, r.Contains(mouse) ? Theme.CardHover : Theme.Sunken, 6);
+            using (var gp = Round(r, 6)) using (var pen = new Pen(Theme.Line)) g.DrawPath(pen, gp);
+            TextRenderer.DrawText(g, text, FBtn, new Rectangle(r.X + 10, r.Y, r.Width - 34, r.Height), Theme.TextC, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            Chevron(g, new Point(r.Right - 14, r.Y + r.Height / 2), 0, Theme.Dim);
+        }
+        hits.Add(new Hit { R = r, Do = a });
+    }
+
+    int Status(Graphics g, int y)
+    {
+        if (status == "") return y;
+        y += 8;
+        if (g != null) TextRenderer.DrawText(g, status, FSub, new Rectangle(Pad, y, W - Pad * 2, 32), Theme.Warn, TextFormatFlags.WordBreak);
+        return y + 32;
+    }
+
+    // dir: 0 down, 1 up, 2 left
+    static void Chevron(Graphics g, Point c, int dir, Color col)
+    {
+        Point[] p = dir == 0 ? new[] { new Point(c.X - 5, c.Y - 2), new Point(c.X, c.Y + 3), new Point(c.X + 5, c.Y - 2) }
+                  : dir == 1 ? new[] { new Point(c.X - 5, c.Y + 2), new Point(c.X, c.Y - 3), new Point(c.X + 5, c.Y + 2) }
+                  : new[] { new Point(c.X + 2, c.Y - 5), new Point(c.X - 3, c.Y), new Point(c.X + 2, c.Y + 5) };
+        using (var pen = new Pen(col, 1.8f)) g.DrawLines(pen, p);
+    }
+
+    static void Fill(Graphics g, Rectangle r, Color c, int rad)
+    {
+        if (g == null) return;
+        using (var gp = Round(r, rad)) using (var b = new SolidBrush(c)) g.FillPath(b, gp);
     }
 
     static GraphicsPath Round(Rectangle r, int rad)
     {
-        var gp = new GraphicsPath(); int d = rad * 2;
+        var gp = new GraphicsPath(); int d = Math.Max(2, rad * 2);
         gp.AddArc(r.X, r.Y, d, d, 180, 90); gp.AddArc(r.Right - d, r.Y, d, d, 270, 90);
         gp.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90); gp.AddArc(r.X, r.Bottom - d, d, d, 90, 90); gp.CloseFigure(); return gp;
+    }
+
+    // For --snapshot: render a page without showing the window.
+    public Bitmap Render(Screen on, int startPage, bool expandHere)
+    {
+        page = startPage; Reload(on);
+        if (expandHere && here != null) { expanded = here; LoadDetails(); Measure(); }
+        var bmp = new Bitmap(Width, Height);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.Clear(Theme.Bg); g.SmoothingMode = SmoothingMode.AntiAlias; DoLayout(g);
+            using (var pen = new Pen(Theme.Border)) g.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+        }
+        return bmp;
+    }
+}
+
+// Menus in the same colours as the panel (drop-downs, tray menu, taskbar-button menu).
+class ThemedColors : ProfessionalColorTable
+{
+    public override Color ToolStripDropDownBackground { get { return Theme.Card; } }
+    public override Color ImageMarginGradientBegin { get { return Theme.Card; } }
+    public override Color ImageMarginGradientMiddle { get { return Theme.Card; } }
+    public override Color ImageMarginGradientEnd { get { return Theme.Card; } }
+    public override Color MenuBorder { get { return Theme.Border; } }
+    public override Color MenuItemBorder { get { return Theme.CardHover; } }
+    public override Color MenuItemSelected { get { return Theme.CardHover; } }
+    public override Color MenuItemSelectedGradientBegin { get { return Theme.CardHover; } }
+    public override Color MenuItemSelectedGradientEnd { get { return Theme.CardHover; } }
+    public override Color MenuItemPressedGradientBegin { get { return Theme.CardHover; } }
+    public override Color MenuItemPressedGradientEnd { get { return Theme.CardHover; } }
+    public override Color CheckBackground { get { return Theme.Card; } }
+    public override Color CheckSelectedBackground { get { return Theme.CardHover; } }
+    public override Color CheckPressedBackground { get { return Theme.CardHover; } }
+    public override Color SeparatorDark { get { return Theme.Border; } }
+    public override Color SeparatorLight { get { return Theme.Card; } }
+}
+
+class ThemedRenderer : ToolStripProfessionalRenderer
+{
+    public ThemedRenderer() : base(new ThemedColors()) { RoundedEdges = false; }
+    protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e) { e.TextColor = e.Item.Enabled ? Theme.TextC : Theme.Dim; base.OnRenderItemText(e); }
+    protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e) { e.ArrowColor = Theme.TextC; base.OnRenderArrow(e); }
+    protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
+    {
+        var r = e.ImageRectangle; e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var pen = new Pen(Theme.Accent, 2f))
+            e.Graphics.DrawLines(pen, new[] { new Point(r.X + 3, r.Y + r.Height / 2), new Point(r.X + r.Width / 2 - 1, r.Bottom - 4), new Point(r.Right - 3, r.Y + 4) });
     }
 }
 
@@ -869,6 +1124,7 @@ class ScreenButton : Form
         var menu = new ContextMenuStrip();
         menu.Items.Add("Open Monitors panel", null, (s, e) => onClick());
         menu.Items.Add("This screen's settings", null, (s, e) => onArrow(this));
+        menu.Opening += (s, e) => menu.Renderer = new ThemedRenderer();
         menu.Items.Add("Put button back in default spot", null, (s, e) => { UserPlaced = false; onMoved(this); });
         ContextMenuStrip = menu;
     }
@@ -934,15 +1190,15 @@ class ScreenButtons
     struct RECT { public int L, T, R, B; }
 
     readonly Dictionary<string, ScreenButton> buttons = new Dictionary<string, ScreenButton>();
-    readonly Action open;
+    readonly Action open; readonly Action<string> openScreen;
     readonly string posFile = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MonitorSwitch", "positions.txt");
     readonly Dictionary<string, Point> saved = new Dictionary<string, Point>();
     string layoutSig = "";
     readonly System.Windows.Forms.Timer timer;
 
-    public ScreenButtons(Action openPanel)
+    public ScreenButtons(Action openPanel, Action<string> openForScreen)
     {
-        open = openPanel;
+        open = openPanel; openScreen = openForScreen;
         string[] lines = new string[0];
         try { if (System.IO.File.Exists(posFile)) lines = System.IO.File.ReadAllLines(posFile); } catch { }
         foreach (var line in lines.Take(64))
@@ -1005,7 +1261,7 @@ class ScreenButtons
             ScreenButton b;
             if (!buttons.TryGetValue(sc.DeviceName, out b))
             {
-                b = new ScreenButton(sc.DeviceName, open, Moved, x => QuickMenu.Toggle(x.ScreenName, x.Bounds));
+                b = new ScreenButton(sc.DeviceName, open, Moved, x => openScreen(x.ScreenName));
                 buttons[sc.DeviceName] = b;
             }
             string n; b.MonitorName = names.TryGetValue(sc.DeviceName.ToUpperInvariant(), out n) ? n : sc.DeviceName;
@@ -1043,229 +1299,6 @@ class ScreenButtons
         if (!b.UserPlaced) { saved.Remove(b.MonitorName); b.Location = DefaultSpot(b, sc); }
         else { b.Location = Clamp(b.Location, b, sc); saved[b.MonitorName] = new Point(b.Left - sc.Bounds.X, b.Top - sc.Bounds.Y); }
         try { System.IO.File.WriteAllLines(posFile, saved.Select(kv => kv.Key + "|" + kv.Value.X + "|" + kv.Value.Y)); } catch { }
-    }
-}
-
-// The small menu that opens from a screen's arrow: orientation, resolution, refresh rate, HDR, main display, off.
-class QuickMenu : Form
-{
-    static QuickMenu inst;
-    public static Action OpenPanel;          // set by Program: opens the full panel
-    string gdi; Rectangle anchor; string status = "";
-    const int W = 350, Pad = 14;
-    static readonly Font FTitle = new Font("Segoe UI Semibold", 12f), FSec = new Font("Segoe UI Semibold", 9f), FSub = new Font("Segoe UI", 8.5f), FBtn = new Font("Segoe UI", 9f);
-
-    static QuickMenu Get() { if (inst == null || inst.IsDisposed) inst = new QuickMenu(); return inst; }
-
-    // From a taskbar arrow: a second click on the same arrow closes it again.
-    public static void Toggle(string gdiName, Rectangle anchorRect)
-    {
-        var q = Get();
-        if (q.Visible && string.Equals(q.gdi, gdiName, StringComparison.OrdinalIgnoreCase)) { q.Hide(); return; }
-        q.ShowFor(gdiName, anchorRect);
-    }
-
-    public static void Open(string gdiName, Rectangle anchorRect) { Get().ShowFor(gdiName, anchorRect); }
-
-    public static Bitmap Snapshot(string gdiName)
-    {
-        var q = new QuickMenu(); q.gdi = gdiName; var h = q.Handle; q.Build();
-        foreach (Control c in q.Controls) { var ch = c.Handle; }
-        var bmp = new Bitmap(q.Width, q.Height); q.DrawToBitmap(bmp, new Rectangle(0, 0, q.Width, q.Height)); return bmp;
-    }
-
-    QuickMenu()
-    {
-        FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; TopMost = true; StartPosition = FormStartPosition.Manual;
-        Width = W; KeyPreview = true; DoubleBuffered = true; AutoScaleMode = AutoScaleMode.None;
-        KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape) Hide(); };
-        Deactivate += (s, e) => { if (!busy) Hide(); };
-        Paint += (s, e) => { using (var p = new Pen(Theme.Border)) e.Graphics.DrawRectangle(p, 0, 0, Width - 1, Height - 1); };
-        Theme.Changed += () => { if (Visible) Build(); };
-    }
-
-    protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.ClassStyle |= 0x20000; cp.ExStyle |= 0x80; return cp; } }
-
-    bool busy;   // true while a change is being applied (the display flicker can steal focus)
-
-    void ShowFor(string gdiName, Rectangle anchorRect)
-    {
-        gdi = gdiName; anchor = anchorRect; status = "";
-        Build(); Place();
-        Show(); Activate(); Win.SetForegroundWindow(Handle);
-    }
-
-    void Place()
-    {
-        var sc = Screen.AllScreens.FirstOrDefault(s => s.DeviceName.Equals(gdi, StringComparison.OrdinalIgnoreCase)) ?? Screen.FromRectangle(anchor);
-        var wa = sc.WorkingArea;
-        int x = Math.Max(wa.Left + 8, Math.Min(anchor.Left, wa.Right - Width - 8));
-        int y = anchor.Top - Height - 6;
-        if (y < wa.Top + 8) y = anchor.Bottom + 6;
-        y = Math.Max(wa.Top + 8, Math.Min(y, wa.Bottom - Height - 8));
-        Location = new Point(x, y);
-    }
-
-    Label Text_(string text, Font f, Color c, int x, int y, int w)
-    {
-        var l = new Label { Text = text, Font = f, ForeColor = c, BackColor = Color.Transparent, Location = new Point(x, y), Size = new Size(w, f.Height + 4), AutoEllipsis = true, UseMnemonic = false };
-        Controls.Add(l); return l;
-    }
-
-    Button Btn(string text, Rectangle r, bool active, Action a)
-    {
-        var b = new Button { Text = text, Bounds = r, FlatStyle = FlatStyle.Flat, Font = FBtn, TabStop = false, UseMnemonic = false, Padding = Padding.Empty,
-            BackColor = active ? Theme.AccentSoft : Theme.Card, ForeColor = active ? Theme.Accent : Theme.TextC, Cursor = Cursors.Hand };
-        if (active) b.BackColor = Blend(Theme.Card, Theme.Accent, Theme.Light ? 0.12 : 0.18);
-        b.FlatAppearance.BorderColor = active ? Theme.Accent : Theme.Line;
-        b.FlatAppearance.MouseOverBackColor = Theme.CardHover;
-        b.Click += (s, e) => a();
-        Controls.Add(b); return b;
-    }
-
-    static Color Blend(Color a, Color b, double t)
-    {
-        return Color.FromArgb((int)(a.R + (b.R - a.R) * t), (int)(a.G + (b.G - a.G) * t), (int)(a.B + (b.B - a.B) * t));
-    }
-
-    ComboBox Combo(Rectangle r, List<string> items, int selected, Action<int> picked)
-    {
-        var c = new ComboBox { Location = r.Location, Width = r.Width, DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat, Font = FBtn,
-            BackColor = Theme.Card, ForeColor = Theme.TextC, MaxDropDownItems = 16, IntegralHeight = false,
-            DrawMode = DrawMode.OwnerDrawFixed, ItemHeight = r.Height - 6 };
-        // Drawn by hand so the box and its list follow the dark / light theme.
-        c.DrawItem += (s, e) =>
-        {
-            if (e.Index < 0) return;
-            bool sel = (e.State & DrawItemState.Selected) != 0 && (e.State & DrawItemState.ComboBoxEdit) == 0;
-            using (var bg = new SolidBrush(sel ? Theme.Accent : Theme.Card)) e.Graphics.FillRectangle(bg, e.Bounds);
-            TextRenderer.DrawText(e.Graphics, c.Items[e.Index].ToString(), FBtn, new Rectangle(e.Bounds.X + 6, e.Bounds.Y, e.Bounds.Width - 6, e.Bounds.Height),
-                sel ? Theme.OnAccent : Theme.TextC, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.NoPrefix);
-        };
-        c.Items.AddRange(items.Cast<object>().ToArray());
-        if (selected >= 0 && selected < items.Count) c.SelectedIndex = selected;
-        c.SelectionChangeCommitted += (s, e) => picked(c.SelectedIndex);
-        Controls.Add(c); return c;
-    }
-
-    void Build()
-    {
-        SuspendLayout();
-        foreach (var c in Controls.Cast<Control>().ToList()) c.Dispose();
-        Controls.Clear();
-        BackColor = Theme.Bg;
-        int y = Pad, inner = W - Pad * 2;
-
-        List<Ccd.Monitor> mons;
-        try { mons = Ccd.List(); } catch (Exception ex) { mons = new List<Ccd.Monitor>(); status = ex.Message; }
-        var m = mons.FirstOrDefault(x => x.Gdi != null && x.Gdi.Equals(gdi, StringComparison.OrdinalIgnoreCase));
-        var cur = m != null ? Ccd.CurrentMode(m.Gdi) : null;
-        if (m == null || cur == null)
-        {
-            Text_("This screen is off", FTitle, Theme.TextC, Pad, y, inner); y += 32;
-            Btn("Open Monitors panel", new Rectangle(Pad, y, inner, 32), false, () => { Hide(); if (OpenPanel != null) OpenPanel(); }); y += 32 + Pad;
-            Height = y; ResumeLayout(); Invalidate(); return;
-        }
-        int activeCount = mons.Count(x => x.Active);
-
-        Text_(m.Name, FTitle, Theme.TextC, Pad, y, inner); y += 26;
-        Text_((m.Primary ? "Main display  ·  " : "") + cur[0] + " × " + cur[1] + "  ·  " + cur[2] + " Hz", FSub, Theme.Dim, Pad, y, inner); y += 26;
-
-        // Orientation
-        Text_("Orientation", FSec, Theme.Dim, Pad, y, inner); y += 20;
-        string[] on = { "Landscape", "Portrait", "Land. flip", "Port. flip" };
-        int segW = (inner + 6) / 4;
-        for (int o = 0; o < 4; o++)
-        {
-            int oo = o; int prev = m.Orientation; string g = m.Gdi;
-            var ob = Btn(on[o], new Rectangle(Pad + o * segW, y, segW - 6, 30), m.Orientation == o, () =>
-            {
-                if (oo == prev) return;
-                Apply(() => { if (Ccd.SetOrientation(g, oo)) MessageBox.Show("Windows will finish rotating this screen after a restart.", "Monitors"); },
-                      () => { try { Ccd.SetOrientation(g, prev); } catch { } });
-            });
-            ob.Font = FSub;
-        }
-        y += 30 + 12;
-
-        // Resolution + refresh rate
-        var modes = Ccd.Modes(m.Gdi);
-        var sizes = modes.Select(x => new { w = x[0], h = x[1] }).Distinct().OrderByDescending(x => x.w * x.h).ThenByDescending(x => x.w).ToList();
-        var rates = modes.Where(x => x[0] == cur[0] && x[1] == cur[1]).Select(x => x[2]).Distinct().OrderByDescending(x => x).ToList();
-        int half = (inner - 8) / 2;
-        Text_("Resolution", FSec, Theme.Dim, Pad, y, half);
-        Text_("Refresh rate", FSec, Theme.Dim, Pad + half + 8, y, half); y += 20;
-        int ow = cur[0], oh = cur[1], ohz = cur[2]; string gd = m.Gdi;
-        Combo(new Rectangle(Pad, y, half, 28), sizes.Select(x => x.w + " × " + x.h).ToList(), sizes.FindIndex(x => x.w == cur[0] && x.h == cur[1]), i =>
-        {
-            var pick = sizes[i]; if (pick.w == ow && pick.h == oh) return;
-            var hzs = modes.Where(x => x[0] == pick.w && x[1] == pick.h).Select(x => x[2]).ToList();
-            int hz = hzs.Contains(ohz) ? ohz : hzs.DefaultIfEmpty(0).Max();
-            Apply(() => Ccd.SetMode(gd, pick.w, pick.h, hz), () => { try { Ccd.SetMode(gd, ow, oh, ohz); } catch { } });
-        });
-        Combo(new Rectangle(Pad + half + 8, y, half, 28), rates.Select(x => x + " Hz").ToList(), rates.IndexOf(cur[2]), i =>
-        {
-            int hz = rates[i]; if (hz == ohz) return;
-            Apply(() => Ccd.SetMode(gd, ow, oh, hz), () => { try { Ccd.SetMode(gd, ow, oh, ohz); } catch { } });
-        });
-        y += 28 + 14;
-
-        // HDR
-        int hdr = Ccd.HdrState(m);
-        Text_("HDR", FSec, Theme.Dim, Pad, y + 7, 60);
-        if (hdr == 0) Text_("Not supported on this screen", FSub, Theme.Dim, Pad + 60, y + 7, inner - 60);
-        else
-        {
-            var mm = m; bool isOn = hdr == 2;
-            Btn(isOn ? "On" : "Off", new Rectangle(Pad + 60, y, 80, 30), isOn, () =>
-                Apply(() => Ccd.SetHdr(mm, !isOn), () => { try { Ccd.SetHdr(mm, isOn); } catch { } }));
-        }
-        y += 30 + 14;
-
-        // Main display / switch off / full panel
-        int third = (inner - 12) / 3;
-        if (!m.Primary && activeCount > 1)
-        {
-            var prevMain = mons.FirstOrDefault(x => x.Primary); string prevKey = prevMain != null ? prevMain.Key : null; string key = m.Key;
-            Btn("Make main", new Rectangle(Pad, y, third, 30), false, () =>
-                Apply(() => Ccd.SetPrimary(key), () => { if (prevKey != null) try { Ccd.SetPrimary(prevKey); } catch { } }));
-        }
-        else Btn("★ Main", new Rectangle(Pad, y, third, 30), true, () => { });
-        if (activeCount > 1)
-        {
-            var before = mons.Where(x => x.Active).ToList(); var want = before.Where(x => x.Key != m.Key).ToList();
-            var pm = mons.FirstOrDefault(x => x.Primary); string pk = pm != null ? pm.Key : null;
-            Btn("Turn off", new Rectangle(Pad + third + 6, y, third, 30), false, () =>
-            {
-                Hide();
-                try { Ccd.Apply(want); } catch (Exception ex) { MessageBox.Show(ex.Message, "Monitors"); return; }
-                Changes.Done(() => Ccd.Restore(before, pk));
-            });
-        }
-        Btn("All settings", new Rectangle(Pad + (third + 6) * 2, y, third, 30), false, () => { Hide(); if (OpenPanel != null) OpenPanel(); });
-        y += 30 + 8;
-
-        if (status != "") { Text_(status, FSub, Theme.Warn, Pad, y, inner); y += 20; }
-        Height = y + Pad - 4;
-        ResumeLayout(); Invalidate();
-    }
-
-    // Apply one change; with "Ask before keeping changes" on, show the undo box, otherwise stay open showing the new values.
-    void Apply(Action change, Action revert)
-    {
-        busy = true;
-        try { change(); status = ""; }
-        catch (Exception ex) { status = ex.Message; busy = false; Build(); Place(); return; }
-        if (Prefs.Confirm) { busy = false; Hide(); Changes.Done(revert); return; }
-        Changes.Done(revert);
-        var t = new System.Windows.Forms.Timer { Interval = 700 };   // let Windows finish the mode change, then show the new values
-        t.Tick += (s, e) =>
-        {
-            t.Stop(); t.Dispose(); busy = false;
-            if (!Visible) return;
-            Build(); Place(); Activate();
-        };
-        t.Start();
     }
 }
 
@@ -1607,7 +1640,8 @@ static class Groups
         return gr.Main == null || gr.On.Count < 2 || (pm != null && pm.Name == gr.Main);
     }
 
-    public static void Apply(Group gr, bool confirm = true)
+    // Switches to the group; returns how to undo it.
+    public static Action Apply(Group gr)
     {
         var mons = Ccd.List();
         var want = mons.Where(m => gr.On.Contains(m.Name)).ToList();
@@ -1618,8 +1652,7 @@ static class Groups
         if (!sameSet) { Ccd.Apply(want); Thread.Sleep(1500); }
         var mm = Ccd.List().FirstOrDefault(m => m.Name == gr.Main && m.Active);
         if (mm != null && !mm.Primary && want.Count > 1) Ccd.SetPrimary(mm.Key);
-        if (confirm) Changes.Done(() => Ccd.Restore(before, beforeMain));
-        else Prefs.SaveCurrent();
+        return () => Ccd.Restore(before, beforeMain);
     }
 }
 
@@ -1733,6 +1766,8 @@ static class Program
         var popup = new Popup();
         var _ = popup.Handle;
         Action show = () => popup.BeginInvoke((Action)(() => { if (popup.Visible) popup.Hide(); else popup.ShowOnCursorScreen(); }));
+        // Taskbar arrow: the panel with that screen's card already open (a second click closes it).
+        Action<string> showScreen = gdi => popup.BeginInvoke((Action)(() => { if (popup.ShowsScreen(gdi)) popup.Hide(); else popup.ShowOnCursorScreen(gdi); }));
 
         var ev = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName);
         new Thread(() => { while (true) { ev.WaitOne(); show(); } }) { IsBackground = true }.Start();
@@ -1758,17 +1793,17 @@ static class Program
             try { Ccd.Apply(all); } catch (Exception ex) { MessageBox.Show(ex.Message); }
             Changes.Done(() => Ccd.Restore(before, beforeMain));
         });
-        menu.Items.Add("Settings", null, (s, e) => popup.BeginInvoke((Action)(() => { popup.ShowSettingsTab(); popup.ShowOnCursorScreen(); })));
-        QuickMenu.OpenPanel = show;
+        menu.Items.Add("Settings", null, (s, e) => popup.BeginInvoke((Action)(() => popup.ShowOnCursorScreen(null, 1))));
         var groupsItem = new ToolStripMenuItem("Groups");
         menu.Items.Insert(1, groupsItem);
         menu.Opening += (s, e) =>
         {
+            menu.Renderer = new ThemedRenderer();
             groupsItem.DropDownItems.Clear();
             foreach (var gr in Groups.All)
             {
                 var grp = gr;
-                groupsItem.DropDownItems.Add(grp.Name, null, (s2, e2) => { try { Groups.Apply(grp); } catch (Exception ex) { MessageBox.Show(ex.Message, "Monitors"); } });
+                groupsItem.DropDownItems.Add(grp.Name, null, (s2, e2) => { try { Changes.Done(Groups.Apply(grp)); } catch (Exception ex) { MessageBox.Show(ex.Message, "Monitors"); } });
             }
             if (Groups.All.Count == 0) groupsItem.DropDownItems.Add(new ToolStripMenuItem("No groups yet - save one in the panel") { Enabled = false });
         };
@@ -1776,7 +1811,7 @@ static class Program
         menu.Items.Add("Quit", null, (s, e) => { tray.Visible = false; Application.Exit(); });
         tray.ContextMenuStrip = menu;
 
-        var screenButtons = new ScreenButtons(show);
+        var screenButtons = new ScreenButtons(show, showScreen);
 
         // After sleep, unlock or sign-in: put your confirmed setup back if Windows changed it, and rebuild the buttons.
         Action restoreSoon = () =>
@@ -1846,26 +1881,19 @@ static class Program
                 {
                     Groups.Load(); var gr = Groups.Find(args[1]);
                     if (gr == null) { Console.WriteLine("Unknown group. Groups: " + string.Join(", ", Groups.All.Select(x => x.Name))); return 2; }
-                    Groups.Apply(gr, false); return 0;
+                    Groups.Apply(gr); Prefs.SaveCurrent(); return 0;
                 }
                 case "--settings":
                     Win.OpenDisplaySettingsOn(Screen.FromPoint(Cursor.Position)); return 0;
                 case "--snapshot":
                 {
                     Prefs.Load(); Groups.Load(); Theme.Light = args.Contains("light") || Prefs.Light;
-                    if (args.Length > 2 && args[2] == "quick")
-                    {
-                        var qb = QuickMenu.Snapshot(Screen.FromPoint(Cursor.Position).DeviceName); qb.Save(args[1]); return 0;
-                    }
-                    var p = new Popup(); p.Reload(Screen.FromPoint(Cursor.Position));
-                    if (args.Length > 2 && args[2] == "layout") p.ShowLayoutTab();
-                    if (args.Length > 2 && args[2] == "settings") p.ShowSettingsTab();
-                    p.CreateControl();
-                    var bmp = new Bitmap(p.Width, p.Height); p.DrawToBitmap(bmp, new Rectangle(0, 0, p.Width, p.Height));
+                    string mode = args.Length > 2 ? args[2] : "";
+                    var bmp = new Popup().Render(Screen.FromPoint(Cursor.Position), mode == "settings" ? 1 : 0, mode == "open");
                     bmp.Save(args[1]); return 0;
                 }
             }
-            Console.WriteLine("Usage: --list | --group NAME | --only NAME | --set N1,N2 | --all | --primary NAME | --orient NAME landscape|portrait|landscape-flipped|portrait-flipped | --settings | --snapshot FILE [layout|settings|quick] [light]");
+            Console.WriteLine("Usage: --list | --group NAME | --only NAME | --set N1,N2 | --all | --primary NAME | --orient NAME landscape|portrait|landscape-flipped|portrait-flipped | --settings | --snapshot FILE [settings|open] [light]");
             return 1;
         }
         catch (Exception ex) { Console.WriteLine(ex.Message); return 1; }

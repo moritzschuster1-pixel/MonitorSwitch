@@ -3,8 +3,8 @@
 Turn individual monitors on and off, choose the main display, and rotate screens — from **whichever screen you can actually see**, without opening Windows Settings.
 
 <p>
-  <img src="docs/panel.png" alt="Monitors tab" width="380">
-  <img src="docs/layout.png" alt="Layout & orientation tab" width="380">
+  <img src="docs/panel.png" alt="The panel with one screen's card open" width="380">
+  <img src="docs/settings.png" alt="Settings" width="380">
 </p>
 
 ## Install (one click)
@@ -33,25 +33,15 @@ MonitorSwitch puts a small button on the taskbar of **every** active screen. Cli
 
 ## What it does
 
-**Monitors tab**
+One panel, opened on whichever screen you're looking at:
 
-- **On/off switch per monitor** — run all of them, any two, or just one. Hit **Apply**.
-- **Double-click a monitor** to switch to only that one.
-- **Set main** — makes that monitor the Windows main display, instantly.
-- **Only this screen** — keep just the screen you're looking at.
-- **All on** — turn everything back on.
-- **Open Windows display settings on this screen** — opens Settings › Display and moves it to the screen you're on (Windows normally opens it wherever it was last).
+- **Map** of how your screens are arranged (main marked ★). Click a screen in the map to open its card.
+- **A card per screen** with an on/off switch. Click the card (or its arrow) to open that screen's settings right inside it: main display, rotation (0° / 90° / 180° / 270°), resolution, refresh rate and HDR. Changes apply straight away.
+- **Groups** — click **+ Save current** to save the screens you have on (and which one is main) under a name like "Gaming" or "Work"; one click switches back to it. Right-click a group to delete it. Also in the tray menu and on the command line (`--group NAME`).
+- **All on**, **Only this screen**, and **Windows settings** (opens Settings › Display on the screen you're on).
+- **Settings** (gear icon): light mode, start with Windows, restore after sleep, and an optional 15-second undo box after every change (off by default).
 
-**Groups** — save any set of monitors (plus which one is main) under a name, e.g. "Gaming" or "Work", and switch to it with one click. Set the switches, click **+ Save as group**, type a name. Right-click a group to delete it. Groups are also in the tray menu and on the command line (`--group NAME`).
-
-**Quick settings per screen** — every screen's taskbar button has a small arrow. Click it for that screen's orientation, resolution, refresh rate, HDR on/off, "Make main" and "Turn off". The same arrow sits on each monitor row in the panel.
-
-**Settings** (gear icon in the panel, or the tray menu) — light mode, start with Windows, restore after sleep, and whether to show the 15-second undo box after each change (off by default).
-
-**Layout & orientation tab**
-
-- A live map of how Windows has your screens arranged — positions, resolutions, which one is main, sideways screens drawn tall.
-- **Orientation per monitor** — Landscape, Portrait, Landscape (flipped), Portrait (flipped). Read straight from Windows, changeable in one click.
+The button on each taskbar has two parts: the screens icon opens the panel, the small arrow opens it with that screen's card already open.
 
 **Remembers your setup** — when you click **Keep changes**, that setup is saved in Windows' own display memory and in MonitorSwitch. Windows often reshuffles monitors when the PC wakes from sleep or a monitor reconnects; MonitorSwitch puts your setup back after wake, unlock and sign-in. Because Windows itself remembers it too, the sign-in screen appears on the main display you chose. (Turn this off with the tray icon's **Restore my setup after sleep**.)
 
@@ -93,7 +83,7 @@ MonitorSwitch.exe --orient "27GL850" portrait     landscape | portrait | landsca
 MonitorSwitch.exe --settings                      open display settings on the screen under the mouse
 MonitorSwitch.exe --install / --uninstall         per-user install (no prompt) / remove (asks first)
 MonitorSwitch.exe --uninstall-quiet               remove without asking
-MonitorSwitch.exe --snapshot FILE.png [layout|settings|quick] [light]   save a picture of the panel (used for these docs)
+MonitorSwitch.exe --snapshot FILE.png [settings|open] [light]   save a picture of the panel (used for these docs)
 ```
 
 Monitor names are the ones `--list` prints. Command-line changes apply immediately, without the 15-second safety box.
@@ -104,7 +94,8 @@ It's a single C# file (`src/MonitorSwitch.cs`) using the Windows display APIs �
 
 - **On/off:** hands Windows the set of monitors that should be active (`SetDisplayConfig`). Windows reuses the arrangement it remembers for that combination, so your usual layout comes back.
 - **Main display:** Windows' main display is the one at position 0,0, so it shifts the whole desktop layout so the chosen monitor sits there.
-- **Layout & orientation:** read live from `QueryDisplayConfig`; rotation is changed with `ChangeDisplaySettingsEx`.
+- **Arrangement, rotation, resolution, refresh rate:** read live from `QueryDisplayConfig` / `EnumDisplaySettings`; changed with `ChangeDisplaySettingsEx`.
+- **HDR:** `DisplayConfigGetDeviceInfo` / `DisplayConfigSetDeviceInfo` (the Windows 11 24H2 HDR requests, falling back to the older advanced-colour ones).
 - **Per-screen buttons:** small always-on-top windows placed on each screen's taskbar, rebuilt whenever the display layout changes.
 
 ## Security & privacy
