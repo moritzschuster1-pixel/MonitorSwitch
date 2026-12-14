@@ -912,9 +912,16 @@ class Popup : Form
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias;
-        DoLayout(g);
+        int need = DoLayout(g);
         using (var pen = new Pen(Theme.Border)) g.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+        // The window always fits what it shows: whatever changed (a message, a card, a page), fix the size right after this paint.
+        if (need != Height && !resizePending)
+        {
+            resizePending = true;
+            BeginInvoke((Action)(() => { resizePending = false; Relayout(); }));
+        }
     }
+    bool resizePending;
 
     // Lays out the page; draws it when g is given. Returns the height it needs.
     int DoLayout(Graphics g)
@@ -1354,9 +1361,11 @@ class Popup : Form
     int Status(Graphics g, int y)
     {
         if (status == "") return y;
-        y += 8;
-        if (g != null) TextRenderer.DrawText(g, status, FSub, new Rectangle(Pad, y, W - Pad * 2, 32), Theme.Warn, TextFormatFlags.WordBreak);
-        return y + 32;
+        y += 10;
+        var flags = TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix;
+        int h = TextRenderer.MeasureText(status, FSub, new Size(W - Pad * 2, 0), flags).Height;
+        if (g != null) TextRenderer.DrawText(g, status, FSub, new Rectangle(Pad, y, W - Pad * 2, h), Theme.Warn, flags);
+        return y + h;
     }
 
     // dir: 0 down, 1 up, 2 left
