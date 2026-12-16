@@ -13,8 +13,8 @@ using System.Windows.Forms;
 
 [assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 [assembly: System.Reflection.AssemblyTitle("Monitors (MonitorSwitch)")]
-[assembly: System.Reflection.AssemblyVersion("1.4.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.4.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.4.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.4.1.0")]
 
 static class Ccd
 {
@@ -1117,7 +1117,7 @@ class Popup : Form
             new Setting { Name = "Light mode", Sub = "Light colours for the panel, menus and buttons",
                 Get = () => Prefs.Light, Set = v => { Prefs.Light = v; Prefs.Save(); Theme.Set(v); } },
             new Setting { Name = "Start with Windows", Sub = Installer.RunningInstalled ? "Starts the moment you sign in" : "Only for the installed copy",
-                Get = () => Prefs.Startup, Set = v => { Prefs.Startup = v; Prefs.Save(); if (Installer.RunningInstalled) Installer.SetStartup(v); } },
+                Get = () => Prefs.Startup, Set = v => { Prefs.Startup = v; Prefs.Save(); if (Installer.RunningInstalled) Installer.SetStartup(v, true); } },
             new Setting { Name = "Restore my setup after sleep", Sub = "Puts your screens back if Windows reshuffles them",
                 Get = () => Prefs.RestoreAfterSleep, Set = v => { Prefs.RestoreAfterSleep = v; Prefs.Save(); } },
         };
@@ -1739,7 +1739,7 @@ class HotkeyWindow : NativeWindow
 // Startup + Start menu shortcuts, and an entry in Settings > Apps (HKCU only).
 static class Installer
 {
-    public const string Version = "1.4.0";
+    public const string Version = "1.4.1";
     const string AppName = "Monitors (MonitorSwitch)";
     const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\MonitorSwitch";
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool DeleteFile(string path);
@@ -1843,7 +1843,13 @@ static class Installer
     // from an unsigned program, so it was dropped. An old task of ours is removed through the Task Scheduler API.)
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run", RunName = "MonitorSwitch", OldTaskName = "MonitorSwitch";
 
-    public static void SetStartup(bool on)
+    // Windows' own on/off record for each startup entry (what Task Manager and Settings > Apps > Startup show and change).
+    // 02 = on, 03 = off. Seen 2026-12-15: with no record at all, Explorer skipped our entry at sign-in.
+    const string ApprovedKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+
+    // userAsked: the in-app switch was flipped, so the user's choice wins over an "off" set in Task Manager.
+    // From install/update, an "off" set in Windows is left alone.
+    public static void SetStartup(bool on, bool userAsked = false)
     {
         RemoveOldTask();
         TryDelete(StartupLnk);   // the pre-1.3 Startup-folder shortcut
@@ -1856,6 +1862,17 @@ static class Installer
                 if (v != null && v.IndexOf(Exe, StringComparison.OrdinalIgnoreCase) >= 0) k.DeleteValue(RunName, false);
             }
         }
+        try
+        {
+            using (var a = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(ApprovedKey))
+            {
+                var cur = a.GetValue(RunName) as byte[];
+                bool offInWindows = cur != null && cur.Length > 0 && (cur[0] & 1) == 1;
+                if (on && (cur == null || userAsked || !offInWindows)) a.SetValue(RunName, new byte[] { 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, Microsoft.Win32.RegistryValueKind.Binary);
+                else if (!on) a.DeleteValue(RunName, false);
+            }
+        }
+        catch { }
     }
 
     // Deletes the 1.3.0 sign-in task, but only if it starts our own installed exe.
