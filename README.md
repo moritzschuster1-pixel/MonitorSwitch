@@ -47,7 +47,7 @@ One panel, opened on whichever screen you're looking at:
 
 The button on each taskbar has two parts: the screens icon opens the panel, the small arrow opens it with that screen's card already open.
 
-**Remembers your setup** — when you click **Keep changes**, that setup is saved in Windows' own display memory and in MonitorSwitch. Windows often reshuffles monitors when the PC wakes from sleep or a monitor reconnects; MonitorSwitch puts your setup back after wake, unlock and sign-in. Because Windows itself remembers it too, the sign-in screen appears on the main display you chose. (Turn this off with the tray icon's **Restore my setup after sleep**.)
+**Remembers your setup** — every change you make here (panel, tray menu or command line) is saved in Windows' own display memory and in MonitorSwitch. Windows often reshuffles monitors when the PC wakes from sleep or a monitor reconnects; MonitorSwitch puts your setup back after wake, unlock and sign-in, and looks again for up to half a minute if one of your screens is slow to come back. Because Windows itself remembers it too, the sign-in screen appears on the main display you chose. (Turn this off with **Restore my setup after sleep** in Settings. While it is on, a change made in Windows Settings instead of here is put back at the next wake or unlock.)
 
 **Optional safety net** — switch on **Ask before keeping changes** in Settings and every change shows a "Keep these display settings?" box on every active screen; if nobody confirms within 15 seconds, it switches back (just like Windows does). It is off by default. If you ever end up on a screen you can't see, press **Win + P** and choose **Extend**.
 
@@ -60,7 +60,9 @@ The button on each taskbar has two parts: the screens icon opens the panel, the 
 | Main screen | Tray icon next to the clock |
 | Start menu | Search for **Monitors** |
 
-The buttons hide while a fullscreen video or game is playing on that screen, follow along when monitors are switched on or off, and pop back if Windows minimizes them (Win+D, sleep, sign-in).
+The buttons hide while a fullscreen video or game is on that screen (each screen is judged by itself, so the button stays on your other screens), follow along when monitors are switched on, off or rotated, and pop back if Windows minimizes them (Win+D, sleep, sign-in).
+
+The panel follows Windows' display scaling (125%, 150%, ...) and gets a little smaller when it wouldn't fit the screen.
 
 ## Build from source instead
 
@@ -72,7 +74,7 @@ cd MonitorSwitch
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-This compiles `src/MonitorSwitch.cs` and runs the same per-user install as the download. `uninstall.ps1` removes it again.
+This compiles `src/MonitorSwitch.cs` and runs the same per-user install as the download. `uninstall.ps1` removes it again. `test.ps1` runs the tests; they never change your screens or settings.
 
 ## Command line
 
@@ -87,10 +89,10 @@ MonitorSwitch.exe --orient "27GL850" portrait     landscape | portrait | landsca
 MonitorSwitch.exe --settings                      open display settings on the screen under the mouse
 MonitorSwitch.exe --install / --uninstall         per-user install (no prompt) / remove (asks first)
 MonitorSwitch.exe --uninstall-quiet               remove without asking
-MonitorSwitch.exe --snapshot FILE.png [settings|open|group] [light]   save a picture of the panel (used for these docs)
+MonitorSwitch.exe --snapshot FILE.png [settings|open|group] [light] [scale=1.5]   save a picture of the panel (used for these docs)
 ```
 
-Monitor names are the ones `--list` prints. Command-line changes apply immediately, without the 15-second safety box.
+Monitor names are the ones `--list` prints. Command-line changes apply immediately, without the 15-second safety box, and are remembered as your setup.
 
 ## How it works
 
@@ -109,16 +111,16 @@ Everything it does, so you can judge it:
 - **No network access of any kind.** No telemetry, no update checks.
 - **No admin rights.** Runs as your normal user and never asks for elevation.
 - **What the installer writes** (all per-user, all removed by the uninstaller):
-  - `%LOCALAPPDATA%\MonitorSwitch\MonitorSwitch.exe` (a copy of the downloaded exe), `positions.txt` (where you dragged the buttons), `prefs.txt` (your settings and the monitor setup you last kept, by monitor name), `groups.txt` (your groups) and `error.log` (only if something goes wrong; capped at 200 KB)
+  - `%LOCALAPPDATA%\MonitorSwitch\MonitorSwitch.exe` (a copy of the downloaded exe), `positions.txt` (where you dragged the buttons), `prefs.txt` (your settings and your last monitor setup, by monitor name), `groups.txt` (your groups) and `error.log` (only if something goes wrong; capped at 200 KB)
   - A `MonitorSwitch` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, so it starts when you sign in (the standard per-user startup entry; removed by Settings › Start with Windows and by the uninstaller, and only if it points at this program)
   - Version 1.3.0 used a Task Scheduler task instead; 1.3.1 and later delete that task on install, but only if it starts this program
   - Start menu shortcuts (`Monitors`, `Uninstall Monitors`)
   - `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\MonitorSwitch`, so it appears in Settings > Apps
-  - It removes the "downloaded from the internet" marker (`Zone.Identifier`) from the **installed copy only**, after you click OK. Without that, Windows would show a security prompt every time it starts with Windows. Your downloaded file is left untouched.
+  - It removes the "downloaded from the internet" marker (`Zone.Identifier`) from the **installed copy only**, after you click Install or Update. Without that, Windows would show a security prompt every time it starts with Windows. Your downloaded file is left untouched.
 - **What it changes:** your display configuration (which monitors are on, the main display, orientation, resolution, refresh rate, HDR). Windows saves these like any change made in Settings.
 - **Uninstall** deletes only the files listed above and the folder if it's then empty — never anything else.
-- **Safety net (optional):** with **Ask before keeping changes** on, every change from the panel, quick menu or tray shows the 15-second "Keep these display settings?" box; if that revert fails, it turns every connected screen on. Command-line switches apply immediately with no box. If you ever do end up on a screen you can't see, press **Win + P** and choose **Extend**.
-- **Never dies silently:** errors are logged to `error.log`; if it crashes it restarts itself.
+- **Safety net (optional):** with **Ask before keeping changes** on, every change from the panel or tray shows the 15-second "Keep these display settings?" box; if that revert fails, it turns every connected screen on. Command-line switches apply immediately with no box. If you ever do end up on a screen you can't see, press **Win + P** and choose **Extend**.
+- **Never dies silently:** errors are logged to `error.log`; if it crashes it restarts itself (once; it won't keep crashing in circles).
 - **Hardening:** loads system DLLs only from System32; single-instance lock and hotkey are per-user; stops only its own installed copy when updating or uninstalling.
 - **Verifiable download:** release exes are built by GitHub Actions from the source in this repo, with a SHA-256 checksum and a signed build-provenance attestation (`gh attestation verify MonitorSwitch.exe --repo moritzschuster1-pixel/MonitorSwitch`). The exe is **not code-signed**, so SmartScreen may warn on first run; on PCs with Smart App Control turned on it may be blocked — build from source instead.
 - Single source file, no third-party dependencies — easy to read before you run it.

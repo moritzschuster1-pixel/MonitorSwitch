@@ -1,6 +1,6 @@
 // MonitorSwitch - turn monitors on/off and pick the main display from any screen.
 // Open it: the button on every screen's taskbar, Win+Ctrl+M, the tray icon, or the Start menu.
-// CLI: --list | --group NAME | --only NAME | --set NAME1,NAME2 | --all | --primary NAME | --orient NAME ORIENTATION | --settings | --snapshot FILE.png [settings|open|group] [light]
+// CLI: --list | --group NAME | --only NAME | --set NAME1,NAME2 | --all | --primary NAME | --orient NAME ORIENTATION | --settings | --snapshot FILE.png [settings|open|group] [light] [scale=1.5]
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -13,8 +13,8 @@ using System.Windows.Forms;
 
 [assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 [assembly: System.Reflection.AssemblyTitle("Monitors (MonitorSwitch)")]
-[assembly: System.Reflection.AssemblyVersion("1.4.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.4.1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.5.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.5.0.0")]
 
 static class Ccd
 {
@@ -192,6 +192,9 @@ static class Ccd
             foreach (var p in all)
                 if (TKey(p) == m.Key && p.target.targetAvailable != 0 && !used.Contains(SKey(p))) { chosen.Add(p); used.Add(SKey(p)); break; }
         }
+        // "wanted" can hold a screen that has since been unplugged: check the rule again on what is really being switched on.
+        unsafeWhy = WhyUnsafe(want.Where(m => chosen.Any(p => TKey(p) == m.Key)), List());
+        if (unsafeWhy != null) throw new Exception("Those screens aren't connected any more.");
         var arr = chosen.Select(p => { p.flags = ACTIVE; p.source.modeInfoIdx = INVALID; p.target.modeInfoIdx = INVALID; return p; }).ToArray();
         int r = SetDisplayConfig((uint)arr.Length, arr, 0, null, SDC_APPLY | SDC_TOPOLOGY_SUPPLIED | SDC_ALLOW_PATH_ORDER_CHANGES);
         if (r != 0) r = SetDisplayConfig((uint)arr.Length, arr, 0, null, SDC_APPLY | SDC_USE_SUPPLIED | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE);
@@ -376,6 +379,28 @@ static class Win
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string title);
     [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr h, int id, uint mods, uint vk);
 
+    delegate bool EnumProc(IntPtr h, IntPtr l);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc p, IntPtr l);
+    [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumProc p, IntPtr l);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, System.Text.StringBuilder sb, int n);
+    public static string ClassOf(IntPtr h) { var sb = new System.Text.StringBuilder(128); GetClassName(h, sb, 128); return sb.ToString(); }
+
+    // The Settings window is titled in the user's language, so look for the frame that holds the SystemSettings process.
+    static IntPtr FindSettings()
+    {
+        var pids = new HashSet<uint>();
+        foreach (var p in Process.GetProcessesByName("SystemSettings")) { pids.Add((uint)p.Id); p.Dispose(); }
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((h, l) =>
+        {
+            if (ClassOf(h) != "ApplicationFrameWindow") return true;
+            EnumChildWindows(h, (c, l2) => { uint pid; GetWindowThreadProcessId(c, out pid); if (pids.Contains(pid)) found = h; return found == IntPtr.Zero; }, IntPtr.Zero);
+            return found == IntPtr.Zero;
+        }, IntPtr.Zero);
+        return found != IntPtr.Zero ? found : FindWindow("ApplicationFrameWindow", "Settings");
+    }
+
     // Open Windows Settings > Display and move the window onto the given screen.
     public static void OpenDisplaySettingsOn(Screen target)
     {
@@ -384,7 +409,7 @@ static class Win
         for (int i = 0; i < 40; i++)
         {
             Thread.Sleep(150);
-            IntPtr h = FindWindow("ApplicationFrameWindow", "Settings");
+            IntPtr h = FindSettings();
             if (h == IntPtr.Zero) continue;
             if (IsZoomed(h)) ShowWindow(h, 9 /*restore*/);
             int w = Math.Min(1280, wa.Width - 40), ht = Math.Min(900, wa.Height - 40);
@@ -393,6 +418,15 @@ static class Win
             return;
         }
     }
+}
+
+// Display scaling (125%, 150%, ...). Everything is laid out in 96-dpi units and scaled by K.
+static class Ui
+{
+    public static float K = 1f;
+    public static void Init() { try { using (var g = Graphics.FromHwnd(IntPtr.Zero)) K = Math.Max(1f, g.DpiX / 96f); } catch { } }
+    public static int S(int v) { return (int)Math.Round(v * K); }
+    public static Font F(string name, float points, float k) { return new Font(name, points * 96f / 72f * k, GraphicsUnit.Pixel); }
 }
 
 // Dark / light colours, switched from Settings.
@@ -439,9 +473,24 @@ static class Changes
 class Popup : Form
 {
     const int W = 400, Pad = 16, CardH = 60, RowH = 38, MapH = 100, CtlX = 132;
-    static readonly Font FTitle = new Font("Segoe UI Semibold", 13f), FName = new Font("Segoe UI Semibold", 10.5f),
-        FSub = new Font("Segoe UI", 8.5f), FBtn = new Font("Segoe UI", 9f), FSec = new Font("Segoe UI Semibold", 8f),
-        FLabel = new Font("Segoe UI", 9.5f), FIcon = new Font("Segoe UI Symbol", 10f);
+    // Layout below is in 96-dpi units; k is the scale on screen: Windows' display scaling, less if the panel would not fit the screen.
+    float k;
+    Font FTitle, FName, FSub, FBtn, FSec, FLabel, FIcon;
+    void SetScale(float v)
+    {
+        if (k == v) return;
+        k = v;
+        FTitle = Ui.F("Segoe UI Semibold", 13f, k); FName = Ui.F("Segoe UI Semibold", 10.5f, k); FSub = Ui.F("Segoe UI", 8.5f, k);
+        FBtn = Ui.F("Segoe UI", 9f, k); FSec = Ui.F("Segoe UI Semibold", 8f, k); FLabel = Ui.F("Segoe UI", 9.5f, k); FIcon = Ui.F("Segoe UI Symbol", 10f, k);
+        nameBox.Font = Ui.F("Segoe UI", 11f, k);
+    }
+    int Px(int v) { return (int)Math.Round(v * k); }
+    Rectangle Px(Rectangle r) { return Rectangle.FromLTRB(Px(r.Left), Px(r.Top), Px(r.Right), Px(r.Bottom)); }
+    Point Units(Point p) { return new Point((int)(p.X / k), (int)(p.Y / k)); }
+    // TextRenderer ignores the drawing scale, so text is placed in real pixels with fonts that are already scaled.
+    void Txt(Graphics g, string s, Font f, Rectangle r, Color c, TextFormatFlags fl) { TextRenderer.DrawText(g, s, f, Px(r), c, fl); }
+    void Txt(Graphics g, string s, Font f, Point p, Color c, TextFormatFlags fl = TextFormatFlags.Default) { TextRenderer.DrawText(g, s, f, new Point(Px(p.X), Px(p.Y)), c, fl); }
+    int TextW(string s, Font f) { return (int)Math.Ceiling(TextRenderer.MeasureText(s, f).Width / k); }
     static int DetailsH { get { return 10 + 5 * RowH + 8; } }
 
     List<Ccd.Monitor> mons = new List<Ccd.Monitor>();
@@ -477,8 +526,9 @@ class Popup : Form
     public Popup()
     {
         FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; TopMost = true; StartPosition = FormStartPosition.Manual;
-        BackColor = Theme.Bg; DoubleBuffered = true; Width = W; KeyPreview = true;
-        nameBox = new TextBox { BorderStyle = BorderStyle.None, Font = new Font("Segoe UI", 11f), MaxLength = 40, Visible = false };
+        BackColor = Theme.Bg; DoubleBuffered = true; KeyPreview = true;
+        nameBox = new TextBox { BorderStyle = BorderStyle.None, MaxLength = 40, Visible = false };
+        SetScale(Ui.K); Width = Px(W);
         Controls.Add(nameBox);
         nameBox.GotFocus += (s, e) => Invalidate(); nameBox.LostFocus += (s, e) => Invalidate();
         Theme.Changed += () => { BackColor = Theme.Bg; StyleNameBox(); Invalidate(); };
@@ -491,21 +541,21 @@ class Popup : Form
         MouseDown += (s, e) =>
         {
             if (e.Button != MouseButtons.Left) return;
-            var h = hits.LastOrDefault(x => x.Drag != null && x.R.Contains(e.Location));
-            dragName = h != null ? h.Drag : null; dragStart = e.Location; dragging = false;
+            var h = hits.LastOrDefault(x => x.Drag != null && x.R.Contains(Units(e.Location)));
+            dragName = h != null ? h.Drag : null; dragStart = Units(e.Location); dragging = false;
         };
         MouseMove += (s, e) =>
         {
-            mouse = e.Location;
-            if (dragName != null && !dragging && (Math.Abs(e.X - dragStart.X) > 5 || Math.Abs(e.Y - dragStart.Y) > 5)) dragging = true;
+            mouse = Units(e.Location);
+            if (dragName != null && !dragging && (Math.Abs(mouse.X - dragStart.X) > 5 || Math.Abs(mouse.Y - dragStart.Y) > 5)) dragging = true;
             Invalidate();
         };
         MouseUp += (s, e) =>
         {
             if (dragging)
             {
-                if (zoneIn.Contains(e.Location)) AddToGroup(dragName);
-                else if (zoneOut.Contains(e.Location)) RemoveFromGroup(dragName);
+                if (zoneIn.Contains(Units(e.Location))) AddToGroup(dragName);
+                else if (zoneOut.Contains(Units(e.Location))) RemoveFromGroup(dragName);
             }
             dragging = false; dragName = null; Invalidate();
         };
@@ -513,7 +563,7 @@ class Popup : Form
         MouseClick += (s, e) =>
         {
             if (dragging) return;   // WinForms raises the click before MouseUp; a drag is not a click
-            var h = hits.LastOrDefault(x => x.R.Contains(e.Location)); if (h == null) return;
+            var h = hits.LastOrDefault(x => x.R.Contains(Units(e.Location))); if (h == null) return;
             if (e.Button == MouseButtons.Right) { if (h.RightDo != null) h.RightDo(); }
             else if (h.Do != null) h.Do();
         };
@@ -570,7 +620,15 @@ class Popup : Form
 
     void Measure()
     {
-        Height = DoLayout(null);
+        // Full size, or a little smaller if the page is taller than this screen (many screens, 150% scaling).
+        int room = (screen ?? Screen.PrimaryScreen).WorkingArea.Height - 16;
+        for (float s = Ui.K; ; s -= 0.05f)
+        {
+            SetScale(s);
+            int need = Px(DoLayout(null));
+            if (need > room && s > 0.6f) continue;
+            Size = new Size(Px(W), need); break;
+        }
         nameBox.Visible = page == 2;
     }
 
@@ -622,10 +680,16 @@ class Popup : Form
         // so it comes back to the same spot even when Windows moves that monitor in the desktop layout.
         string homeKey = here; Point rel = Point.Empty; int relAnchor = 0;
         if (screen != null) { rel = new Point(Left - screen.Bounds.X, Top - screen.Bounds.Y); relAnchor = anchorY - screen.Bounds.Y; }
-        busy = true; status = "";
+        busy = true; status = ""; bool failed = false;
         try { change(); }
-        catch (Exception ex) { status = ex.Message; }
-        if (status == "")
+        catch (Exception ex) { status = ex.Message; failed = true; }
+        if (failed)
+        {
+            // Part of it may have gone through. With the undo box on, go back; otherwise remember what is really on now.
+            if (Prefs.Confirm) { try { revert(); } catch (Exception ex) { Log.Write(ex); } }
+            else Changes.Done(null);
+        }
+        else
         {
             if (Prefs.Confirm) { busy = false; Hide(); Changes.Done(revert); return; }
             Changes.Done(revert);
@@ -661,20 +725,20 @@ class Popup : Form
         var before = Active(); string mk = MainKey();
         var undo = new List<Action>();
         var wantOn = mons.Where(Want).ToList();
+        string why = Ccd.WhyUnsafe(wantOn, mons);
+        if (why != null) { status = why; Relayout(); return; }
         var on = new Dictionary<string, bool>(pOn); var rot = new Dictionary<string, int>(pRot);
         var mode = new Dictionary<string, int[]>(pMode); var hd = new Dictionary<string, bool>(pHdr); string main = pMain;
         ClearPending();
         Do(() =>
         {
-            string why = Ccd.WhyUnsafe(wantOn, mons);
-            if (why != null) throw new Exception(why);
             if (on.Count > 0) { Ccd.Apply(wantOn); Thread.Sleep(1500); }
             var now = Ccd.List();
             Func<string, Ccd.Monitor> live = k => now.FirstOrDefault(x => x.Key == k && x.Active && x.Gdi != null);
             foreach (var kv in rot)
             {
                 var m = live(kv.Key); if (m == null) continue;
-                string g = m.Gdi; int prev = m.Orientation; Ccd.SetOrientation(g, kv.Value);
+                string g = m.Gdi; int prev = m.Orientation; if (Ccd.SetOrientation(g, kv.Value)) status = NeedsRestart;
                 undo.Add(() => { try { Ccd.SetOrientation(g, prev); } catch { } });
             }
             foreach (var kv in mode)
@@ -757,12 +821,14 @@ class Popup : Form
         Do(() => Ccd.SetPrimary(key), () => { if (prev != null) try { Ccd.SetPrimary(prev); } catch { } });
     }
 
+    const string NeedsRestart = "Windows will finish rotating this screen after a restart.";
+
     void Rotate(Ccd.Monitor m, int o)
     {
         if (Staged) { if (o == m.Orientation) pRot.Remove(m.Key); else pRot[m.Key] = o; Invalidate(); return; }
         if (m.Orientation == o) return;
         string g = m.Gdi; int prev = m.Orientation;
-        Do(() => { if (Ccd.SetOrientation(g, o)) status = "Windows will finish rotating this screen after a restart."; },
+        Do(() => { if (Ccd.SetOrientation(g, o)) status = NeedsRestart; },
            () => { try { Ccd.SetOrientation(g, prev); } catch { } });
     }
 
@@ -881,6 +947,9 @@ class Popup : Form
         if (editOn.Count == 0) { status = "Drag at least one screen into the group."; Relayout(); return; }
         if (editOn.All(n => mons.Any(m => m.Name == n && m.Headset)))
         { status = "Add at least one monitor. A VR headset alone doesn't count: you couldn't see Windows on it."; Relayout(); return; }
+        var clash = Groups.Find(name);
+        if (clash != null && !clash.Name.Equals(editOriginal, StringComparison.OrdinalIgnoreCase))
+        { status = "There is already a group called \"" + clash.Name + "\". Pick another name."; Relayout(); nameBox.Focus(); return; }
         Groups.Save(name, editOn, editOn.Count > 1 ? editMain : editOn[0], editOriginal);
         GoTo(0);
     }
@@ -899,14 +968,14 @@ class Popup : Form
             it.Click += (s, e) => pick(ii);
             cms.Items.Add(it);
         }
-        cms.MinimumSize = new Size(Math.Max(r.Width, 10), 0);
+        cms.MinimumSize = new Size(Math.Max(Px(r.Width), 10), 0);
         cms.Closed += (s, e) => BeginInvoke((Action)(() =>
         {
-            menuOpen = false;
+            menuOpen = false; cms.Dispose();
             if (!busy && Visible && Form.ActiveForm != this) Hide();
         }));
         menuOpen = true;
-        cms.Show(this, new Point(r.X, r.Bottom + 2));
+        cms.Show(this, new Point(Px(r.X), Px(r.Bottom + 2)));
     }
 
     // ---------- drawing ----------
@@ -914,7 +983,9 @@ class Popup : Form
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias;
-        int need = DoLayout(g);
+        g.ScaleTransform(k, k);
+        int need = Px(DoLayout(g));
+        g.ResetTransform();
         using (var pen = new Pen(Theme.Border)) g.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
         // The window always fits what it shows: whatever changed (a message, a card, a page), fix the size right after this paint.
         if (need != Height && !resizePending)
@@ -952,7 +1023,7 @@ class Popup : Form
                 {
                     Fill(g, r, open ? Theme.AccentSoft : hov ? Theme.CardHover : Theme.Card, 4);
                     using (var gp = Round(r, 4)) using (var pen = new Pen(open || m.Primary ? Theme.Accent : Theme.Line, m.Primary ? 2f : 1f)) g.DrawPath(pen, gp);
-                    TextRenderer.DrawText(g, (m.Primary ? "★ " : "") + m.Name + (m.Key == here ? "\n(this screen)" : ""), FSub, r, Theme.TextC,
+                    Txt(g, (m.Primary ? "★ " : "") + m.Name + (m.Key == here ? "\n(this screen)" : ""), FSub, r, Theme.TextC,
                         TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
                 }
                 var mk = m.Key;
@@ -969,11 +1040,11 @@ class Popup : Form
         // groups
         Section(g, "GROUPS", y);
         if (g != null && Groups.All.Count > 0)
-            TextRenderer.DrawText(g, "right-click to edit or delete", FSub, new Rectangle(Pad, y - 1, W - Pad * 2, 16), Theme.Dim, TextFormatFlags.Right);
+            Txt(g, "right-click to edit or delete", FSub, new Rectangle(Pad, y - 1, W - Pad * 2, 16), Theme.Dim, TextFormatFlags.Right);
         y += 22;
         if (Groups.All.Count == 0)
         {
-            if (g != null) TextRenderer.DrawText(g, "Make named groups of screens, like \"Gaming\" or \"Work\", and switch between them in one click.",
+            if (g != null) Txt(g, "Make named groups of screens, like \"Gaming\" or \"Work\", and switch between them in one click.",
                 FSub, new Rectangle(Pad, y, W - Pad * 2, 34), Theme.Dim, TextFormatFlags.WordBreak);
             y += 38;
         }
@@ -984,7 +1055,7 @@ class Popup : Form
             {
                 bool isNew = i == names.Count;
                 string text = isNew ? "+ New group" : names[i];
-                int w = Math.Min(W - Pad * 2, TextRenderer.MeasureText(text, FBtn).Width + 28);
+                int w = Math.Min(W - Pad * 2, TextW(text, FBtn) + 28);
                 if (x + w > maxR) { x = Pad; rowY += h + 8; }
                 var r = new Rectangle(x, rowY, w, h);
                 if (isNew) Chip(g, r, text, false, () => EditGroup(null), true);
@@ -1043,7 +1114,6 @@ class Popup : Form
         else
         {
             sub.Add(m.Width + " × " + m.Height);
-            if (m.Key == expanded && curMode != null) sub.Add(Ccd.HzLabel(curMode[2]));
             if (m.Connection != null) sub.Add(m.Connection);
             if (m.Headset) sub.Add("VR headset");
             if (WantMain() == m.Key) sub.Add("main");
@@ -1051,8 +1121,9 @@ class Popup : Form
         }
         if (g != null)
         {
-            TextRenderer.DrawText(g, m.Name, FName, new Point(r.X + 16, y + 10), want ? Theme.TextC : Theme.Dim, TextFormatFlags.NoPrefix);
-            TextRenderer.DrawText(g, string.Join("  ·  ", sub), FSub, new Point(r.X + 16, y + 34), changed ? Theme.Accent : Theme.Dim, TextFormatFlags.NoPrefix);
+            int tw = r.Width - 16 - (16 + 42 + 12 + 28 + 4);   // up to the arrow
+            Txt(g, m.Name, FName, new Rectangle(r.X + 16, y + 10, tw, 22), want ? Theme.TextC : Theme.Dim, TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+            Txt(g, string.Join("  ·  ", sub), FSub, new Rectangle(r.X + 16, y + 34, tw, 18), changed ? Theme.Accent : Theme.Dim, TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
         }
         var mk = m.Key; var mm = m;
         bool canOpen = m.Active && want;
@@ -1099,7 +1170,7 @@ class Popup : Form
 
         Label(g, "HDR", r.X + 16, dy, pHdr.ContainsKey(m.Key));
         int hs = WantHdr(m);
-        if (hs == 0) { if (g != null) TextRenderer.DrawText(g, "Not supported", FSub, new Rectangle(cx, dy, cw, RowH), Theme.Dim, TextFormatFlags.Right | TextFormatFlags.VerticalCenter); }
+        if (hs == 0) { if (g != null) Txt(g, "Not supported", FSub, new Rectangle(cx, dy, cw, RowH), Theme.Dim, TextFormatFlags.Right | TextFormatFlags.VerticalCenter); }
         else Switch(g, new Rectangle(r.Right - 16 - 42, dy + (RowH - 22) / 2, 42, 22), hs == 2, () => ToggleHdr(mm));
         return r.Bottom;
     }
@@ -1111,15 +1182,15 @@ class Popup : Form
         return new List<Setting>
         {
             new Setting { Name = "Use an Apply button", Sub = "Tick first, then Apply. Off: changes happen at once.",
-                Get = () => Prefs.ApplyButton, Set = v => { Prefs.ApplyButton = v; Prefs.Save(); ClearPending(); } },
+                Get = () => Prefs.ApplyButton, Set = v => { Prefs.Change(() => Prefs.ApplyButton = v); ClearPending(); } },
             new Setting { Name = "Ask before keeping changes", Sub = "15-second undo box after every change",
-                Get = () => Prefs.Confirm, Set = v => { Prefs.Confirm = v; Prefs.Save(); } },
+                Get = () => Prefs.Confirm, Set = v => { Prefs.Change(() => Prefs.Confirm = v); } },
             new Setting { Name = "Light mode", Sub = "Light colours for the panel, menus and buttons",
-                Get = () => Prefs.Light, Set = v => { Prefs.Light = v; Prefs.Save(); Theme.Set(v); } },
+                Get = () => Prefs.Light, Set = v => { Prefs.Change(() => Prefs.Light = v); Theme.Set(v); } },
             new Setting { Name = "Start with Windows", Sub = Installer.RunningInstalled ? "Starts the moment you sign in" : "Only for the installed copy",
-                Get = () => Prefs.Startup, Set = v => { Prefs.Startup = v; Prefs.Save(); if (Installer.RunningInstalled) Installer.SetStartup(v, true); } },
+                Get = () => Prefs.Startup && !Installer.StartupOffInWindows, Set = v => { Prefs.Change(() => Prefs.Startup = v); if (Installer.RunningInstalled) Installer.SetStartup(v, true); } },
             new Setting { Name = "Restore my setup after sleep", Sub = "Puts your screens back if Windows reshuffles them",
-                Get = () => Prefs.RestoreAfterSleep, Set = v => { Prefs.RestoreAfterSleep = v; Prefs.Save(); } },
+                Get = () => Prefs.RestoreAfterSleep, Set = v => { Prefs.Change(() => Prefs.RestoreAfterSleep = v); } },
         };
     }
 
@@ -1132,8 +1203,8 @@ class Popup : Form
             Fill(g, r, r.Contains(mouse) ? Theme.CardHover : Theme.Card, 8);
             if (g != null)
             {
-                TextRenderer.DrawText(g, st.Name, FName, new Point(r.X + 16, y + 10), Theme.TextC);
-                TextRenderer.DrawText(g, st.Sub, FSub, new Rectangle(r.X + 16, y + 34, r.Width - 16 - 70, 18), Theme.Dim, TextFormatFlags.EndEllipsis);
+                Txt(g, st.Name, FName, new Point(r.X + 16, y + 10), Theme.TextC);
+                Txt(g, st.Sub, FSub, new Rectangle(r.X + 16, y + 34, r.Width - 16 - 70, 18), Theme.Dim, TextFormatFlags.EndEllipsis);
             }
             var s = st;
             Action flip = () => { try { s.Set(!s.Get()); status = ""; } catch (Exception ex) { status = ex.Message; } Invalidate(); };
@@ -1141,7 +1212,7 @@ class Popup : Form
             Switch(g, new Rectangle(r.Right - 16 - 42, y + (CardH - 22) / 2, 42, 22), st.Get(), flip);
             y += CardH + 8;
         }
-        if (g != null) TextRenderer.DrawText(g, "Monitors " + Installer.Version + "   ·   Win+Ctrl+M opens this panel", FSub, new Point(Pad, y + 4), Theme.Dim);
+        if (g != null) Txt(g, "Monitors " + Installer.Version + (Program.Hotkey != null ? "   ·   " + Program.Hotkey + " opens this panel" : ""), FSub, new Point(Pad, y + 4), Theme.Dim);
         y += 24;
         y = Status(g, y);
         return y + Pad - 4;
@@ -1155,7 +1226,8 @@ class Popup : Form
         var nb = new Rectangle(Pad, y, W - Pad * 2, 36);
         Fill(g, nb, Theme.Sunken, 6);
         if (g != null) using (var gp = Round(nb, 6)) using (var pen = new Pen(nameBox.Focused ? Theme.Accent : Theme.Line)) g.DrawPath(pen, gp);
-        var tb = new Rectangle(nb.X + 10, nb.Y + (nb.Height - nameBox.PreferredHeight) / 2, nb.Width - 20, nameBox.PreferredHeight);
+        var nbPx = Px(nb);
+        var tb = new Rectangle(nbPx.X + Px(10), nbPx.Y + (nbPx.Height - nameBox.PreferredHeight) / 2, nbPx.Width - Px(20), nameBox.PreferredHeight);
         if (nameBox.Bounds != tb) nameBox.Bounds = tb;
         y += 36 + 18;
 
@@ -1179,10 +1251,10 @@ class Popup : Form
         {
             var hot = zoneIn.Contains(mouse) ? zoneIn : zoneOut.Contains(mouse) ? zoneOut : Rectangle.Empty;
             if (hot != Rectangle.Empty) using (var gp = Round(hot, 8)) using (var pen = new Pen(Theme.Accent, 2f)) g.DrawPath(pen, gp);
-            int w = TextRenderer.MeasureText(dragName, FBtn).Width + 28;
+            int w = TextW(dragName, FBtn) + 28;
             var fr = new Rectangle(mouse.X - w / 2, mouse.Y - 15, w, 30);
             Fill(g, fr, Theme.Accent, 15);
-            TextRenderer.DrawText(g, dragName, FBtn, fr, Theme.OnAccent, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            Txt(g, dragName, FBtn, fr, Theme.OnAccent, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
         }
 
         if (g != null) using (var pen = new Pen(Theme.Border)) g.DrawLine(pen, Pad, y, W - Pad, y);
@@ -1212,7 +1284,7 @@ class Popup : Form
         return new Rectangle(Pad, y, W - Pad * 2, 20 + rows * 30 + (rows - 1) * 8);
     }
 
-    int ChipW(string n) { return Math.Min(W - Pad * 2 - 20, TextRenderer.MeasureText(n, FBtn).Width + 28 + 22); }
+    int ChipW(string n) { return Math.Min(W - Pad * 2 - 20, TextW(n, FBtn) + 28 + 22); }
 
     void DrawZone(Graphics g, Rectangle z, List<string> items, bool inGroup, string empty)
     {
@@ -1220,7 +1292,7 @@ class Popup : Form
         {
             Fill(g, z, Theme.Sunken, 8);
             using (var gp = Round(z, 8)) using (var pen = new Pen(Theme.Line) { DashStyle = inGroup ? DashStyle.Dash : DashStyle.Solid }) g.DrawPath(pen, gp);
-            if (items.Count == 0) TextRenderer.DrawText(g, empty, FSub, z, Theme.Dim, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            if (items.Count == 0) Txt(g, empty, FSub, z, Theme.Dim, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
         }
         int x = z.X + 10, y = z.Y + 10;
         foreach (var n in items)
@@ -1235,9 +1307,9 @@ class Popup : Form
             {
                 Fill(g, r, isMain ? Theme.AccentSoft : r.Contains(mouse) ? Theme.CardHover : Theme.Card, 15);
                 using (var gp = Round(r, 15)) using (var pen = new Pen(isMain ? Theme.Accent : Theme.Line)) g.DrawPath(pen, gp);
-                TextRenderer.DrawText(g, inGroup ? "★" : "+", FIcon, new Rectangle(r.X + 6, r.Y, 20, r.Height),
+                Txt(g, inGroup ? "★" : "+", FIcon, new Rectangle(r.X + 6, r.Y, 20, r.Height),
                     inGroup ? (isMain ? Theme.Accent : Theme.Line) : Theme.Dim, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
-                TextRenderer.DrawText(g, n + (connected ? "" : " (not connected)"), FBtn, new Rectangle(r.X + 24, r.Y, r.Width - 30, r.Height),
+                Txt(g, n + (connected ? "" : " (not connected)"), FBtn, new Rectangle(r.X + 24, r.Y, r.Width - 30, r.Height),
                     connected ? Theme.TextC : Theme.Dim, TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             }
             if (inGroup)
@@ -1262,7 +1334,7 @@ class Popup : Form
             hits.Add(new Hit { R = br, Do = () => GoTo(0) });
             tx = Pad + 30;
         }
-        if (g != null) TextRenderer.DrawText(g, title, FTitle, new Point(tx, y), Theme.TextC);
+        if (g != null) Txt(g, title, FTitle, new Point(tx, y), Theme.TextC);
         IconButton(g, new Rectangle(W - Pad - 28, y, 28, 28), "✕", () => Hide());
         if (!back) IconButton(g, new Rectangle(W - Pad - 28 - 34, y, 28, 28), "⚙", () => GoTo(1));
         return y + 28 + 16;
@@ -1270,14 +1342,14 @@ class Popup : Form
 
     void Section(Graphics g, string text, int y)
     {
-        if (g != null) TextRenderer.DrawText(g, text, FSec, new Point(Pad + 2, y), Theme.Dim);
+        if (g != null) Txt(g, text, FSec, new Point(Pad + 2, y), Theme.Dim);
     }
 
     void Label(Graphics g, string text, int x, int y, bool changed)
     {
         if (g == null) return;
         if (changed) using (var b = new SolidBrush(Theme.Accent)) g.FillEllipse(b, x - 10, y + RowH / 2 - 3, 6, 6);
-        TextRenderer.DrawText(g, text, FLabel, new Rectangle(x, y, CtlX - 16, RowH), changed ? Theme.Accent : Theme.TextC, TextFormatFlags.VerticalCenter);
+        Txt(g, text, FLabel, new Rectangle(x, y, CtlX - 16, RowH), changed ? Theme.Accent : Theme.TextC, TextFormatFlags.VerticalCenter);
     }
 
     void IconButton(Graphics g, Rectangle r, string glyph, Action a)
@@ -1285,7 +1357,7 @@ class Popup : Form
         if (g != null)
         {
             if (r.Contains(mouse)) Fill(g, r, Theme.CardHover, 6);
-            TextRenderer.DrawText(g, glyph, FIcon, r, Theme.TextC, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            Txt(g, glyph, FIcon, r, Theme.TextC, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
         }
         hits.Add(new Hit { R = r, Do = a });
     }
@@ -1298,7 +1370,7 @@ class Popup : Form
             Color bg = primary ? (disabled ? Theme.Off : hov ? Theme.AccentHover : Theme.Accent) : (hov ? Theme.CardHover : Theme.Card);
             Color fg = primary ? (disabled ? Theme.Dim : Theme.OnAccent) : disabled ? Theme.Line : danger ? Theme.Warn : Theme.TextC;
             Fill(g, r, bg, 6);
-            TextRenderer.DrawText(g, text, primary ? FName : FBtn, r, fg, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            Txt(g, text, primary ? FName : FBtn, r, fg, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
         }
         if (!disabled) hits.Add(new Hit { R = r, Do = a });
     }
@@ -1310,7 +1382,7 @@ class Popup : Form
             bool hov = r.Contains(mouse);
             Fill(g, r, active ? Theme.AccentSoft : hov ? Theme.CardHover : ghost ? Theme.Bg : Theme.Card, r.Height / 2);
             using (var gp = Round(r, r.Height / 2)) using (var pen = new Pen(active ? Theme.Accent : Theme.Line) { DashStyle = ghost ? DashStyle.Dash : DashStyle.Solid }) g.DrawPath(pen, gp);
-            TextRenderer.DrawText(g, text, FBtn, r, active ? Theme.Accent : ghost ? Theme.Dim : Theme.TextC, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            Txt(g, text, FBtn, r, active ? Theme.Accent : ghost ? Theme.Dim : Theme.TextC, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
         }
         hits.Add(new Hit { R = r, Do = a });
     }
@@ -1341,7 +1413,7 @@ class Popup : Form
                 var inner = Rectangle.Inflate(sr, -2, -2);
                 if (i == selected) { Fill(g, inner, Theme.AccentSoft, 5); using (var gp = Round(inner, 5)) using (var pen = new Pen(Theme.Accent)) g.DrawPath(pen, gp); }
                 else if (sr.Contains(mouse)) Fill(g, inner, Theme.CardHover, 5);
-                TextRenderer.DrawText(g, parts[i], FBtn, sr, i == selected ? Theme.Accent : Theme.TextC, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                Txt(g, parts[i], FBtn, sr, i == selected ? Theme.Accent : Theme.TextC, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
             }
             int ii = i;
             hits.Add(new Hit { R = sr, Do = () => pick(ii) });
@@ -1354,7 +1426,7 @@ class Popup : Form
         {
             Fill(g, r, r.Contains(mouse) ? Theme.CardHover : Theme.Sunken, 6);
             using (var gp = Round(r, 6)) using (var pen = new Pen(Theme.Line)) g.DrawPath(pen, gp);
-            TextRenderer.DrawText(g, text, FBtn, new Rectangle(r.X + 10, r.Y, r.Width - 34, r.Height), Theme.TextC, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            Txt(g, text, FBtn, new Rectangle(r.X + 10, r.Y, r.Width - 34, r.Height), Theme.TextC, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
             Chevron(g, new Point(r.Right - 14, r.Y + r.Height / 2), 0, Theme.Dim);
         }
         hits.Add(new Hit { R = r, Do = a });
@@ -1365,8 +1437,8 @@ class Popup : Form
         if (status == "") return y;
         y += 10;
         var flags = TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix;
-        int h = TextRenderer.MeasureText(status, FSub, new Size(W - Pad * 2, 0), flags).Height;
-        if (g != null) TextRenderer.DrawText(g, status, FSub, new Rectangle(Pad, y, W - Pad * 2, h), Theme.Warn, flags);
+        int h = (int)Math.Ceiling(TextRenderer.MeasureText(status, FSub, new Size(Px(W - Pad * 2), 0), flags).Height / k);
+        if (g != null) Txt(g, status, FSub, new Rectangle(Pad, y, W - Pad * 2, h), Theme.Warn, flags);
         return y + h;
     }
 
@@ -1403,7 +1475,7 @@ class Popup : Form
         var bmp = new Bitmap(Width, Height);
         using (var g = Graphics.FromImage(bmp))
         {
-            g.Clear(Theme.Bg); g.SmoothingMode = SmoothingMode.AntiAlias; DoLayout(g);
+            g.Clear(Theme.Bg); g.SmoothingMode = SmoothingMode.AntiAlias; g.ScaleTransform(k, k); DoLayout(g); g.ResetTransform();
             using (var pen = new Pen(Theme.Border)) g.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
         }
         if (page == 2) { var h = nameBox.Handle; nameBox.DrawToBitmap(bmp, nameBox.Bounds); }
@@ -1487,11 +1559,11 @@ class KeepDialog : Form
     KeepDialog()
     {
         FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; TopMost = true; StartPosition = FormStartPosition.Manual;
-        BackColor = Theme.Bg; Size = new Size(420, 150); Font = new Font("Segoe UI", 10f);
-        var title = new Label { Text = "Keep these display settings?", ForeColor = Theme.TextC, Font = new Font("Segoe UI Semibold", 13f), Location = new Point(20, 16), AutoSize = true };
-        countdown = new Label { ForeColor = Theme.Dim, Location = new Point(20, 50), Size = new Size(380, 22) };
-        var keepBtn = new Button { Text = "Keep changes", Location = new Point(20, 92), Size = new Size(180, 38), FlatStyle = FlatStyle.Flat, BackColor = Theme.Accent, ForeColor = Theme.OnAccent };
-        var revertBtn = new Button { Text = "Revert", Location = new Point(220, 92), Size = new Size(180, 38), FlatStyle = FlatStyle.Flat, BackColor = Theme.Card, ForeColor = Theme.TextC };
+        BackColor = Theme.Bg; Size = new Size(Ui.S(420), Ui.S(150)); Font = new Font("Segoe UI", 10f);
+        var title = new Label { Text = "Keep these display settings?", ForeColor = Theme.TextC, Font = new Font("Segoe UI Semibold", 13f), Location = new Point(Ui.S(20), Ui.S(16)), AutoSize = true };
+        countdown = new Label { ForeColor = Theme.Dim, Location = new Point(Ui.S(20), Ui.S(50)), Size = new Size(Ui.S(380), Ui.S(22)) };
+        var keepBtn = new Button { Text = "Keep changes", Location = new Point(Ui.S(20), Ui.S(92)), Size = new Size(Ui.S(180), Ui.S(38)), FlatStyle = FlatStyle.Flat, BackColor = Theme.Accent, ForeColor = Theme.OnAccent };
+        var revertBtn = new Button { Text = "Revert", Location = new Point(Ui.S(220), Ui.S(92)), Size = new Size(Ui.S(180), Ui.S(38)), FlatStyle = FlatStyle.Flat, BackColor = Theme.Card, ForeColor = Theme.TextC };
         keepBtn.FlatAppearance.BorderSize = 0; revertBtn.FlatAppearance.BorderSize = 0;
         keepBtn.Click += (s, e) => { var k = keep; CloseAll(); if (k != null) { try { k(); } catch { } } };
         // Don't let a stray Enter / key-repeat confirm on a screen you can't see: Keep needs a real click,
@@ -1516,10 +1588,11 @@ class ScreenButton : Form
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
     public readonly string ScreenName;
     public string MonitorName;
-    public static readonly Size BtnSize = new Size(62, 32);
+    const int BtnW = 62, BtnH = 32;
+    public static Size BtnSize { get { return new Size(Ui.S(BtnW), Ui.S(BtnH)); } }
     const int IconW = 44;    // left part opens the panel, right part (the arrow) opens this screen's quick settings
     readonly Action onClick; readonly Action<ScreenButton> onMoved, onArrow;
-    Point down; bool pressed, dragging; int hover = -1;   // -1 none, 0 icon, 1 arrow
+    Point down; bool pressed, dragging; public bool Dragging { get { return dragging; } } int hover = -1;   // -1 none, 0 icon, 1 arrow
     public bool UserPlaced;
 
     public ScreenButton(string screenName, Action click, Action<ScreenButton> moved, Action<ScreenButton> arrow)
@@ -1528,9 +1601,9 @@ class ScreenButton : Form
         FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; TopMost = true; StartPosition = FormStartPosition.Manual;
         Size = BtnSize; BackColor = Theme.Card; DoubleBuffered = true; Cursor = Cursors.Hand;
         MinimizeBox = false; MaximizeBox = false; ControlBox = false;
-        using (var gp = RoundRect(new Rectangle(0, 0, Width, Height), 7)) Region = new Region(gp);
+        using (var gp = RoundRect(new Rectangle(0, 0, Width, Height), Ui.S(7))) Region = new Region(gp);
         var tip = new ToolTip(); tip.SetToolTip(this, "Monitors - click to switch, arrow for this screen's settings, drag to move");
-        MouseMove += (s, e) => { int h = e.X >= IconW ? 1 : 0; if (h != hover) { hover = h; Invalidate(); } };
+        MouseMove += (s, e) => { int h = e.X >= Ui.S(IconW) ? 1 : 0; if (h != hover) { hover = h; Invalidate(); } };
         MouseLeave += (s, e) => { hover = -1; Invalidate(); };
         MouseDown += (s, e) => { if (e.Button == MouseButtons.Left) { pressed = true; dragging = false; down = e.Location; } };
         MouseMove += (s, e) =>
@@ -1544,7 +1617,7 @@ class ScreenButton : Form
             if (e.Button != MouseButtons.Left) return;
             pressed = false;
             if (dragging) { dragging = false; UserPlaced = true; onMoved(this); }
-            else if (e.X >= IconW) onArrow(this);
+            else if (e.X >= Ui.S(IconW)) onArrow(this);
             else onClick();
         };
         var menu = new ContextMenuStrip();
@@ -1584,8 +1657,9 @@ class ScreenButton : Form
 
     protected override void OnPaint(PaintEventArgs e)
     {
-        var g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias;
-        using (var b = new SolidBrush(Theme.Card)) g.FillRectangle(b, ClientRectangle);
+        var g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias; g.ScaleTransform(Ui.K, Ui.K);
+        const int Width = BtnW, Height = BtnH;   // drawn in 96-dpi units
+        using (var b = new SolidBrush(Theme.Card)) g.FillRectangle(b, 0, 0, Width, Height);
         if (hover >= 0) using (var b = new SolidBrush(Theme.CardHover))
             g.FillRectangle(b, hover == 0 ? new Rectangle(0, 0, IconW, Height) : new Rectangle(IconW, 0, Width - IconW, Height));
         using (var pen = new Pen(Theme.Line)) using (var gp = RoundRect(new Rectangle(0, 0, Width - 1, Height - 1), 7)) g.DrawPath(pen, gp);
@@ -1610,10 +1684,17 @@ class ScreenButton : Form
 // Keeps one ScreenButton on every active screen; follows monitors being switched on/off.
 class ScreenButtons
 {
-    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    delegate bool EnumProc(IntPtr h, IntPtr l);
+    delegate void WinEventProc(IntPtr hook, uint ev, IntPtr h, int obj, int child, uint thread, uint time);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc p, IntPtr l);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int index);
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, System.Text.StringBuilder sb, int n);
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attr, out int value, int size);
+    [DllImport("user32.dll")] static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr mod, WinEventProc p, uint pid, uint tid, uint flags);
     struct RECT { public int L, T, R, B; }
+    readonly WinEventProc onForeground;   // kept here so it isn't garbage-collected while Windows still calls it
 
     readonly Dictionary<string, ScreenButton> buttons = new Dictionary<string, ScreenButton>();
     readonly Action open; readonly Action<string> openScreen;
@@ -1642,9 +1723,49 @@ class ScreenButtons
         timer = new System.Windows.Forms.Timer { Interval = 1000 };
         timer.Tick += (s, e) => Tick();
         timer.Start();
+        // Clicking the taskbar puts it in front of our button; come back right away instead of at the next tick.
+        // (EVENT_SYSTEM_FOREGROUND, delivered to this thread; nothing is loaded into other programs.)
+        onForeground = (hook, ev, h, obj, child, thread, time) => Tick();
+        SetWinEventHook(3, 3, IntPtr.Zero, onForeground, 0, 0, 0 /*WINEVENT_OUTOFCONTEXT*/ | 2 /*WINEVENT_SKIPOWNPROCESS*/);
         Tick();
     }
 
+    // Desktop, taskbars, Start, search, Alt+Tab and task view: never a "fullscreen program", even when they cover a screen.
+    static readonly HashSet<string> ShellClasses = new HashSet<string> { "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+        "Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow", "MultitaskingViewFrame", "ForegroundStaging", "EdgeUiInputTopWndClass" };
+
+    // A program window as fullscreen detection sees it, front to back.
+    public class Win32Window { public Rectangle R; public bool FramedMax; }
+
+    static List<Win32Window> WindowsFrontToBack()
+    {
+        var list = new List<Win32Window>();
+        EnumWindows((h, l) =>
+        {
+            if (!IsWindowVisible(h) || IsIconic(h)) return true;
+            int ex = GetWindowLong(h, -20);
+            if ((ex & (0x80 | 0x20 | 0x08000000)) != 0) return true;                 // tool, click-through and no-activate windows (overlays, our buttons)
+            int cloaked; if (DwmGetWindowAttribute(h, 14, out cloaked, 4) == 0 && cloaked != 0) return true;
+            RECT r; if (!GetWindowRect(h, out r) || r.R <= r.L || r.B <= r.T) return true;
+            if (ShellClasses.Contains(Win.ClassOf(h))) return true;
+            list.Add(new Win32Window { R = Rectangle.FromLTRB(r.L, r.T, r.R, r.B), FramedMax = Win.IsZoomed(h) && (GetWindowLong(h, -16) & 0x00C40000) != 0 });
+            return true;
+        }, IntPtr.Zero);
+        return list;
+    }
+
+    // Is a fullscreen program what you see on this screen? Looks at every screen by itself, not only at the window you're working in.
+    // On a screen without a taskbar an ordinary maximized window covers everything too; that isn't fullscreen.
+    public static bool FullscreenOn(Rectangle bounds, Rectangle work, IEnumerable<Win32Window> frontToBack)
+    {
+        foreach (var w in frontToBack)
+        {
+            if (w.R.Contains(bounds)) return !(w.FramedMax && work == bounds);
+            var part = Rectangle.Intersect(w.R, bounds);
+            if ((long)part.Width * part.Height * 2 > (long)bounds.Width * bounds.Height) return false;   // a normal window covers most of it
+        }
+        return false;
+    }
 
     public void ForceRebuild() { layoutSig = ""; }
 
@@ -1656,15 +1777,12 @@ class ScreenButtons
         {
             var sig = Sig();
             if (sig != layoutSig) { layoutSig = sig; Rebuild(); }
-            var fg = GetForegroundWindow(); RECT fr; GetWindowRect(fg, out fr);
-            var cb = new System.Text.StringBuilder(64); GetClassName(fg, cb, 64); var cls = cb.ToString();
-            bool shell = cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd";
+            var windows = WindowsFrontToBack();
             foreach (var sc in Screen.AllScreens)
             {
                 ScreenButton b; if (!buttons.TryGetValue(sc.DeviceName, out b)) continue;
-                var bd = sc.Bounds;
-                bool fullscreen = fg != IntPtr.Zero && !shell && fr.L <= bd.Left && fr.T <= bd.Top && fr.R >= bd.Right && fr.B >= bd.Bottom;
-                if (fullscreen) { if (b.Visible) b.Hide(); }
+                if (b.Dragging) continue;
+                if (FullscreenOn(sc.Bounds, sc.WorkingArea, windows)) { if (b.Visible) b.Hide(); }
                 else
                 {
                     if (!b.Visible) b.Show();
@@ -1700,7 +1818,13 @@ class ScreenButtons
     void Place(ScreenButton b, Screen sc)
     {
         Point off;
-        if (saved.TryGetValue(b.MonitorName, out off)) { b.UserPlaced = true; b.Location = Clamp(new Point(sc.Bounds.X + off.X, sc.Bounds.Y + off.Y), b, sc); return; }
+        if (saved.TryGetValue(b.MonitorName, out off))
+        {
+            b.UserPlaced = true; b.Location = Clamp(FromEdge(off, sc.Bounds), b, sc);
+            var edge = ToEdge(b.Location, b.Size, sc.Bounds);
+            if (edge != off && off.X >= 0 && off.Y >= 0) { saved[b.MonitorName] = edge; SavePositions(); }   // saved by 1.4.1 or older
+            return;
+        }
         b.UserPlaced = false;
         b.Location = DefaultSpot(b, sc);
     }
@@ -1713,6 +1837,15 @@ class ScreenButtons
         return new Point(wa.Left + 12, wa.Bottom - b.Height - 12);
     }
 
+    // A dragged spot is kept from the nearest edges (negative = from the right / bottom), so the button stays on the taskbar
+    // when the screen is rotated or its resolution changes.
+    public static Point ToEdge(Point at, Size size, Rectangle bd)
+    {
+        int x = at.X - bd.X, y = at.Y - bd.Y;
+        return new Point(x + size.Width / 2 > bd.Width / 2 ? x - bd.Width : x, y + size.Height / 2 > bd.Height / 2 ? y - bd.Height : y);
+    }
+    public static Point FromEdge(Point off, Rectangle bd) { return new Point(off.X < 0 ? bd.Right + off.X : bd.X + off.X, off.Y < 0 ? bd.Bottom + off.Y : bd.Y + off.Y); }
+
     static Point Clamp(Point p, ScreenButton b, Screen sc)
     {
         var bd = sc.Bounds;
@@ -1723,7 +1856,12 @@ class ScreenButtons
     {
         var sc = Screen.AllScreens.FirstOrDefault(s => s.DeviceName == b.ScreenName) ?? Screen.FromControl(b);
         if (!b.UserPlaced) { saved.Remove(b.MonitorName); b.Location = DefaultSpot(b, sc); }
-        else { b.Location = Clamp(b.Location, b, sc); saved[b.MonitorName] = new Point(b.Left - sc.Bounds.X, b.Top - sc.Bounds.Y); }
+        else { b.Location = Clamp(b.Location, b, sc); saved[b.MonitorName] = ToEdge(b.Location, b.Size, sc.Bounds); }
+        SavePositions();
+    }
+
+    void SavePositions()
+    {
         try { System.IO.File.WriteAllLines(posFile, saved.Select(kv => kv.Key + "|" + kv.Value.X + "|" + kv.Value.Y)); } catch { }
     }
 }
@@ -1739,21 +1877,23 @@ class HotkeyWindow : NativeWindow
 // Startup + Start menu shortcuts, and an entry in Settings > Apps (HKCU only).
 static class Installer
 {
-    public const string Version = "1.4.1";
+    public const string Version = "1.5.0";
     const string AppName = "Monitors (MonitorSwitch)";
     const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\MonitorSwitch";
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool DeleteFile(string path);
 
+    public static string DirForTests = null;   // set only by tests\Tests.cs, so tests never touch the real settings
     public static string Dir
     {
         get
         {
+            if (DirForTests != null) return DirForTests;
             var root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             if (string.IsNullOrEmpty(root) || !System.IO.Path.IsPathRooted(root)) throw new Exception("Can't find your AppData\\Local folder.");
             return System.IO.Path.Combine(root, "MonitorSwitch");
         }
     }
-    static readonly string[] OurFiles = { "MonitorSwitch.exe", "positions.txt", "MonitorSwitch.ico", "prefs.txt", "error.log", "groups.txt" };
+    static readonly string[] OurFiles = { "MonitorSwitch.exe", "positions.txt", "MonitorSwitch.ico", "prefs.txt", "error.log", "groups.txt", "prefs.txt.tmp", "groups.txt.tmp" };
     public static string Exe { get { return System.IO.Path.Combine(Dir, "MonitorSwitch.exe"); } }
     static string Self { get { return System.IO.Path.GetFullPath(Application.ExecutablePath); } }
     public static bool RunningInstalled { get { return string.Equals(Self, System.IO.Path.GetFullPath(Exe), StringComparison.OrdinalIgnoreCase); } }
@@ -1846,6 +1986,15 @@ static class Installer
     // Windows' own on/off record for each startup entry (what Task Manager and Settings > Apps > Startup show and change).
     // 02 = on, 03 = off. Seen 2026-12-15: with no record at all, Explorer skipped our entry at sign-in.
     const string ApprovedKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+
+    public static bool StartupOffInWindows
+    {
+        get
+        {
+            try { using (var a = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(ApprovedKey)) { var v = a != null ? a.GetValue(RunName) as byte[] : null; return v != null && v.Length > 0 && (v[0] & 1) == 1; } }
+            catch { return false; }
+        }
+    }
 
     // userAsked: the in-app switch was flipped, so the user's choice wins over an "off" set in Task Manager.
     // From install/update, an "off" set in Windows is left alone.
@@ -2102,6 +2251,16 @@ static class Prefs
     public static string Main;
     static string FilePath { get { return System.IO.Path.Combine(Installer.Dir, "prefs.txt"); } }
 
+    // Change a setting on top of what's in the file: the command line may have written it since the app started.
+    public static void Change(Action set) { Load(); set(); Save(); }
+
+    // Write next to the file, then swap, so a crash or power cut can't leave a half-written file.
+    public static void WriteSafely(string file, IEnumerable<string> lines)
+    {
+        System.IO.File.WriteAllLines(file + ".tmp", lines);
+        if (System.IO.File.Exists(file)) System.IO.File.Replace(file + ".tmp", file, null); else System.IO.File.Move(file + ".tmp", file);
+    }
+
     public static void Load()
     {
         try
@@ -2128,23 +2287,30 @@ static class Prefs
         try
         {
             System.IO.Directory.CreateDirectory(Installer.Dir);
-            System.IO.File.WriteAllLines(FilePath, new[] { "restore=" + (RestoreAfterSleep ? "1" : "0"), "confirm=" + (Confirm ? "1" : "0"),
+            WriteSafely(FilePath, new[] { "restore=" + (RestoreAfterSleep ? "1" : "0"), "confirm=" + (Confirm ? "1" : "0"),
                 "theme=" + (Light ? "light" : "dark"), "startup=" + (Startup ? "1" : "0"), "applybutton=" + (ApplyButton ? "1" : "0"), "main=" + (Main ?? ""), "on=" + string.Join("\t", On) });
         }
-        catch { }
+        catch (Exception ex) { Log.Write(ex); }
     }
 
     public static void SaveCurrent()
     {
         var l = Ccd.List();
-        On = l.Where(m => m.Active).Select(m => m.Name).ToList();
-        var p = l.FirstOrDefault(m => m.Primary); Main = p != null ? p.Name : null;
-        Save();
+        var p = l.FirstOrDefault(m => m.Primary);
+        Change(() => { On = l.Where(m => m.Active).Select(m => m.Name).ToList(); Main = p != null ? p.Name : null; });
+    }
+
+    // True while a screen of your setup isn't connected (yet): some take a while to come back after sleep.
+    public static bool SomeMissing()
+    {
+        if (!RestoreAfterSleep || On.Count == 0) return false;
+        var l = Ccd.List(); return On.Any(n => !l.Any(m => m.Name == n));
     }
 
     // Returns true if it changed anything.
     public static bool ApplyIfDrifted()
     {
+        Load();
         if (!RestoreAfterSleep || On.Count == 0) return false;
         var l = Ccd.List();
         var want = l.Where(m => On.Contains(m.Name)).ToList();
@@ -2189,7 +2355,7 @@ static class Groups
         try
         {
             System.IO.Directory.CreateDirectory(Installer.Dir);
-            System.IO.File.WriteAllLines(FilePath, All.Select(gr => gr.Name + "\t" + (gr.Main ?? "") + "\t" + string.Join("\t", gr.On)));
+            Prefs.WriteSafely(FilePath, All.Select(gr => gr.Name + "\t" + (gr.Main ?? "") + "\t" + string.Join("\t", gr.On)));
         }
         catch (Exception ex) { Log.Write(ex); }
     }
@@ -2258,6 +2424,8 @@ static class Program
     static string ShowEventName { get { return @"Local\MonitorSwitch_Show_" + UserTag; } }
     static string MutexName { get { return @"Local\MonitorSwitch_" + UserTag; } }
 
+    public static string Hotkey = "Win+Ctrl+M";   // null if both shortcuts were taken by other programs
+
     public static Icon MakeIcon()
     {
         var bmp = new Bitmap(32, 32);
@@ -2277,6 +2445,7 @@ static class Program
         // Load system DLLs only from System32, never from the folder the exe was downloaded to.
         try { SetDefaultDllDirectories(0x800 /*LOAD_LIBRARY_SEARCH_SYSTEM32*/); } catch { }
         SetProcessDPIAware();
+        Ui.Init();
         Application.EnableVisualStyles();
         // Never die silently: log UI-thread errors and keep running; if a background thread crashes, restart.
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
@@ -2284,9 +2453,10 @@ static class Program
         AppDomain.CurrentDomain.UnhandledException += (s, e) =>
         {
             Log.Write(e.ExceptionObject as Exception);
-            try { if (Installer.RunningInstalled) Process.Start(new ProcessStartInfo(Installer.Exe, "--background --restarted") { UseShellExecute = false }); } catch { }
+            // Not if this copy was itself just restarted: then it would only crash in circles.
+            try { if (Installer.RunningInstalled && !(args.Contains("--restarted") && (DateTime.Now - Process.GetCurrentProcess().StartTime).TotalSeconds < 60)) Process.Start(new ProcessStartInfo(Installer.Exe, "--background --restarted") { UseShellExecute = false }); } catch { }
         };
-        if (args.Length > 0 && args[0] == "--install") { try { Installer.Install(); return 0; } catch { return 1; } }
+        if (args.Length > 0 && args[0] == "--install") { try { Installer.Install(); return 0; } catch (Exception ex) { Log.Write(ex); return 1; } }
         if (args.Length > 0 && args[0] == "--uninstall") return Installer.Uninstall(false);
         if (args.Length > 0 && args[0] == "--uninstall-quiet") return Installer.Uninstall(true);
         if (args.Length > 0 && args[0] != "--background") return Cli(args);
@@ -2326,6 +2496,7 @@ static class Program
             hotkey = Win.RegisterHotKey(hk.Handle, 1, 0x0002 | 0x0004 | 0x0001 | 0x4000, (uint)Keys.M) ? "Ctrl+Shift+Alt+M" : null;
         }
 
+        Hotkey = hotkey;
         var tray = new NotifyIcon { Icon = MakeIcon(), Text = hotkey != null ? "Monitors (" + hotkey + ")" : "Monitors", Visible = true };
         tray.MouseUp += (s, e) => { if (e.Button == MouseButtons.Left) show(); };
         var menu = new ContextMenuStrip();
@@ -2334,9 +2505,9 @@ static class Program
         {
             List<Ccd.Monitor> all; List<Ccd.Monitor> before; string beforeMain = null;
             try { all = Ccd.List(); before = all.Where(m => m.Active).ToList(); var pm = all.FirstOrDefault(m => m.Primary); if (pm != null) beforeMain = pm.Key; }
-            catch (Exception ex) { MessageBox.Show(ex.Message); return; }
+            catch (Exception ex) { MessageBox.Show(ex.Message, "Monitors"); return; }
             if (all.All(m => m.Active)) return;
-            try { Ccd.Apply(all); } catch (Exception ex) { MessageBox.Show(ex.Message); }
+            try { Ccd.Apply(all); } catch (Exception ex) { MessageBox.Show(ex.Message, "Monitors"); return; }
             Changes.Done(() => Ccd.Restore(before, beforeMain));
         });
         menu.Items.Add("Settings", null, (s, e) => popup.BeginInvoke((Action)(() => popup.ShowOnCursorScreen(null, 1))));
@@ -2360,14 +2531,20 @@ static class Program
         var screenButtons = new ScreenButtons(show, showScreen);
 
         // After sleep, unlock or sign-in: put your confirmed setup back if Windows changed it, and rebuild the buttons.
+        // Looks again a few times while one of your screens hasn't come back yet.
+        System.Windows.Forms.Timer restoring = null;
         Action restoreSoon = () =>
         {
-            var t = new System.Windows.Forms.Timer { Interval = 4000 };
+            if (restoring != null) restoring.Dispose();   // resume and unlock come right after each other
+            int tries = 0;
+            var t = restoring = new System.Windows.Forms.Timer { Interval = 4000 };
             t.Tick += (s, e) =>
             {
-                t.Stop(); t.Dispose();
-                try { Prefs.ApplyIfDrifted(); } catch (Exception ex) { Log.Write(ex); }
+                t.Stop(); bool again = false;
+                try { Prefs.ApplyIfDrifted(); again = ++tries < 6 && Prefs.SomeMissing(); } catch (Exception ex) { Log.Write(ex); }
                 screenButtons.ForceRebuild();
+                if (restoring != t) return;               // a newer round has taken over
+                if (again) t.Start(); else { t.Dispose(); restoring = null; }
             };
             t.Start();
         };
@@ -2385,6 +2562,9 @@ static class Program
         return 0;
     }
 
+    // A command-line switch counts as your setup too; otherwise the next wake from sleep would undo it.
+    static void Remember() { try { if (System.IO.Directory.Exists(Installer.Dir)) Prefs.SaveCurrent(); } catch (Exception ex) { Log.Write(ex); } }
+
     static int Cli(string[] args)
     {
         AttachConsole(-1);
@@ -2401,20 +2581,20 @@ static class Program
                             m.Gdi, (m.Active ? m.Width + "x" + m.Height + " at " + m.X + "," + m.Y + "  " + Ccd.Monitor.OrientationNames[m.Orientation] : "") +
                             (m.Connection != null ? "  " + m.Connection : "") + (m.Headset ? "  VR headset" : ""));
                     return 0;
-                case "--all": Ccd.Apply(mons); return 0;
+                case "--all": Ccd.Apply(mons); Remember(); return 0;
                 case "--only":
                 case "--set":
                 {
                     var names = args[1].Split(',').Select(x => x.Trim()).ToList();
                     var pick = mons.Where(m => names.Any(n => m.Name.Equals(n, StringComparison.OrdinalIgnoreCase))).ToList();
                     if (pick.Count != names.Count) { Console.WriteLine("Unknown monitor name. Use --list."); return 2; }
-                    Ccd.Apply(pick); return 0;
+                    Ccd.Apply(pick); Remember(); return 0;
                 }
                 case "--primary":
                 {
                     var m = mons.FirstOrDefault(x => x.Name.Equals(args[1], StringComparison.OrdinalIgnoreCase));
                     if (m == null) { Console.WriteLine("Unknown monitor name."); return 2; }
-                    Ccd.SetPrimary(m.Key); return 0;
+                    Ccd.SetPrimary(m.Key); Remember(); return 0;
                 }
                 case "--orient":
                 {
@@ -2428,20 +2608,21 @@ static class Program
                 {
                     Groups.Load(); var gr = Groups.Find(args[1]);
                     if (gr == null) { Console.WriteLine("Unknown group. Groups: " + string.Join(", ", Groups.All.Select(x => x.Name))); return 2; }
-                    Groups.Apply(gr); Prefs.SaveCurrent(); return 0;
+                    Groups.Apply(gr); Remember(); return 0;
                 }
                 case "--settings":
                     Win.OpenDisplaySettingsOn(Screen.FromPoint(Cursor.Position)); return 0;
                 case "--snapshot":
                 {
                     Prefs.Load(); Groups.Load(); Theme.Light = args.Contains("light") || Prefs.Light;
+                    foreach (var a in args) { float sc; if (a.StartsWith("scale=") && float.TryParse(a.Substring(6), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out sc) && sc >= 1 && sc <= 4) Ui.K = sc; }
                     string mode = args.Length > 2 ? args[2] : "";
                     var bmp = new Popup().Render(Screen.FromPoint(Cursor.Position), mode == "settings" ? 1 : mode == "group" ? 2 : 0, mode == "open");
                     bmp.Save(args[1]); return 0;
                 }
             }
-            Console.WriteLine("Usage: --list | --group NAME | --only NAME | --set N1,N2 | --all | --primary NAME | --orient NAME landscape|portrait|landscape-flipped|portrait-flipped | --settings | --snapshot FILE [settings|open|group] [light]");
-            return 1;
+            Console.WriteLine("Usage: --list | --group NAME | --only NAME | --set N1,N2 | --all | --primary NAME | --orient NAME landscape|portrait|landscape-flipped|portrait-flipped | --settings | --snapshot FILE [settings|open|group] [light] [scale=1.5]");
+            return args[0] == "--help" || args[0] == "-h" || args[0] == "/?" ? 0 : 1;
         }
         catch (Exception ex) { Console.WriteLine(ex.Message); return 1; }
     }

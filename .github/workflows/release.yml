@@ -1,13 +1,13 @@
 # Release build for MonitorSwitch.
 # Builds MonitorSwitch.exe on GitHub's servers from the committed source and publishes it as a release,
 # with a SHA-256 checksum and a signed build-provenance attestation, so anyone can verify the download
-# was built from this repository. Runs when src/MonitorSwitch.cs changes on main (one release per version).
+# was built from this repository. The tests run first, and only the newest release is kept. Runs when src/MonitorSwitch.cs changes on main (one release per version).
 name: Build release
 
 on:
   push:
     branches: [main]
-    paths: ['src/**', 'assets/**', '.github/workflows/release.yml']
+    paths: ['src/**', 'tests/**', 'assets/**', '.github/workflows/release.yml']
   workflow_dispatch:
 
 permissions:
@@ -19,7 +19,11 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Test
+        shell: pwsh
+        run: ./test.ps1
 
       - name: Read version
         id: ver
@@ -53,7 +57,7 @@ jobs:
 
       - name: Attest build provenance
         if: steps.exists.outputs.exists == '0'
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
         with:
           subject-path: dist/MonitorSwitch.exe
 
@@ -65,7 +69,7 @@ jobs:
         run: |
           $v = "${{ steps.ver.outputs.version }}"
           $notes = @"
-          Download **MonitorSwitch.exe**, double-click it and press OK. Uninstall from Settings > Apps.
+          Download **MonitorSwitch.exe**, double-click it and press **Install** (or **Update**). Uninstall from Settings > Apps.
 
           Built by GitHub Actions from commit ${{ github.sha }}. Verify the download:
           - SHA-256: see MonitorSwitch.exe.sha256
@@ -74,3 +78,19 @@ jobs:
           The exe is not code-signed, so Windows SmartScreen may warn the first time (More info > Run anyway).
           "@
           gh release create "v$v" dist/MonitorSwitch.exe dist/MonitorSwitch.exe.sha256 --repo "${{ github.repository }}" --title "Monitors v$v" --notes $notes
+
+      - name: Remove older releases
+        if: steps.exists.outputs.exists == '0'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $keep = "v${{ steps.ver.outputs.version }}"
+          $repo = "${{ github.repository }}"
+          # Only once the new one is really there with its file.
+          $assets = gh release view $keep --repo $repo --json assets --jq '.assets[].name'
+          if ($LASTEXITCODE -ne 0 -or $assets -notcontains 'MonitorSwitch.exe') { throw "$keep isn't complete; keeping the older releases." }
+          gh release list --repo $repo --json tagName --jq '.[].tagName' | Where-Object { $_ -ne $keep } | ForEach-Object {
+            gh release delete $_ --repo $repo --yes --cleanup-tag
+            if ($LASTEXITCODE -ne 0) { throw "Could not delete $_" }
+          }
