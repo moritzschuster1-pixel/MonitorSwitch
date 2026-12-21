@@ -1,5 +1,5 @@
 // MonitorSwitch - turn monitors on/off and pick the main display from any screen.
-// Open it: the button on every screen's taskbar, Win+Ctrl+M, the tray icon, or the Start menu.
+// Open it: the button on every screen's taskbar, Ctrl+Shift+Alt+M, the tray icon, or the Start menu.
 // CLI: --list | --group NAME | --only NAME | --set NAME1,NAME2 | --all | --primary NAME | --orient NAME ORIENTATION | --settings | --snapshot FILE.png [settings|open|group] [light] [scale=1.5]
 using System;
 using System.Collections.Generic;
@@ -13,8 +13,8 @@ using System.Windows.Forms;
 
 [assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 [assembly: System.Reflection.AssemblyTitle("Monitors (MonitorSwitch)")]
-[assembly: System.Reflection.AssemblyVersion("1.5.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.5.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.6.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.6.0.0")]
 
 static class Ccd
 {
@@ -196,10 +196,81 @@ static class Ccd
         unsafeWhy = WhyUnsafe(want.Where(m => chosen.Any(p => TKey(p) == m.Key)), List());
         if (unsafeWhy != null) throw new Exception("Those screens aren't connected any more.");
         var arr = chosen.Select(p => { p.flags = ACTIVE; p.source.modeInfoIdx = INVALID; p.target.modeInfoIdx = INVALID; return p; }).ToArray();
+        var keys = arr.Select(TKey).ToList();
         int r = SetDisplayConfig((uint)arr.Length, arr, 0, null, SDC_APPLY | SDC_TOPOLOGY_SUPPLIED | SDC_ALLOW_PATH_ORDER_CHANGES);
-        if (r != 0) r = SetDisplayConfig((uint)arr.Length, arr, 0, null, SDC_APPLY | SDC_USE_SUPPLIED | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE);
-        if (r != 0) throw new Exception("Windows refused that monitor setup (error " + r + ").");
+        // Windows can answer "done" and still leave a screen off (seen 2026-12-21), so look at what is really on.
+        if (r != 0 || !WaitFor(keys, 2500))
+        {
+            r = SetDisplayConfig((uint)arr.Length, arr, 0, null, SDC_APPLY | SDC_USE_SUPPLIED | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE);
+            if (r != 0) throw new Exception("Windows refused that monitor setup (error " + r + ").");
+            if (!WaitFor(keys, 3000)) throw new Exception("Windows didn't switch to those screens.");
+            try { Layouts.Reapply(); } catch (Exception ex) { Log.Write(ex); }   // this way Windows puts them in any order
+        }
         Persist();
+    }
+
+    static List<string> ActiveKeys() { PATH[] act; MODE[] modes; Query(QDC_ONLY_ACTIVE, out act, out modes); return act.Select(TKey).Distinct().OrderBy(x => x).ToList(); }
+
+    // Waits until exactly these screens are on, twice in a row (a screen can blink off while it changes mode).
+    public static bool WaitFor(IEnumerable<string> keys, int ms)
+    {
+        var want = keys.Distinct().OrderBy(x => x).ToList(); int seen = 0;
+        for (var until = DateTime.UtcNow.AddMilliseconds(ms); ; Thread.Sleep(150))
+        {
+            bool same = false; try { same = ActiveKeys().SequenceEqual(want); } catch { }
+            seen = same ? seen + 1 : 0;
+            if (seen >= 2) return true;
+            if (DateTime.UtcNow > until) return false;
+        }
+    }
+
+    // The whole display setup as Windows has it: which screens, where, main, resolution, refresh rate, rotation.
+    // Taken before every change, so any change can be put back exactly.
+    public class Snapshot
+    {
+        PATH[] paths; MODE[] modes;
+        public List<string> Keys;
+        public static Snapshot Take()
+        {
+            var s = new Snapshot(); Query(QDC_ONLY_ACTIVE, out s.paths, out s.modes);
+            s.Keys = s.paths.Select(TKey).Distinct().ToList(); return s;
+        }
+        // Returns false if the exact setup can't come back; then the same screens are on in a mode Windows picks, or else every
+        // connected screen, so you are never left without a picture.
+        public bool Restore()
+        {
+            if (SetDisplayConfig((uint)paths.Length, paths, (uint)modes.Length, modes, SDC_APPLY | SDC_USE_SUPPLIED | SDC_SAVE_TO_DATABASE | SDC_ALLOW_CHANGES) == 0
+                && WaitFor(Keys, 2500)) return true;
+            if (!RestoreSafeMode()) AllOnNow();
+            return false;
+        }
+        // The same screens, but Windows picks the mode: brings a screen back that can't show its old mode any more.
+        public bool RestoreSafeMode()
+        {
+            var bare = paths.Select(p =>
+            {
+                p.flags = ACTIVE; p.source.modeInfoIdx = INVALID; p.target.modeInfoIdx = INVALID;
+                p.target.refreshNum = 0; p.target.refreshDen = 0; p.target.scanLineOrdering = 0;   // the old refresh rate is kept here too
+                return p;
+            }).ToArray();
+            return SetDisplayConfig((uint)bare.Length, bare, 0, null, SDC_APPLY | SDC_USE_SUPPLIED | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE) == 0 && WaitFor(Keys, 3000);
+        }
+    }
+
+    // The last resort. Works even when no screen is on at all (Windows then refuses every question about displays with error 50).
+    public static void AllOnNow() { SetDisplayConfig(0, null, 0, null, SDC_APPLY | 0x4 /*SDC_TOPOLOGY_EXTEND*/); }
+    public static bool AnyOn() { try { return ActiveKeys().Count > 0; } catch { return false; } }
+
+    // Makes a change that must not lose a screen. If one goes dark, puts everything back and says so.
+    public static void Guard(Action change)
+    {
+        var before = Snapshot.Take();
+        Exception error = null;
+        try { change(); } catch (Exception ex) { error = ex; }   // a failed change can take a screen down too, so check either way
+        if (WaitFor(before.Keys, 3000)) { if (error != null) throw error; return; }
+        bool exact = before.Restore();
+        throw new Exception(exact ? "A screen went dark during that change, so everything was put back."
+                                  : "A screen went dark during that change. Your screens are back on, but check their settings.");
     }
 
     // Save the current active setup in Windows' display database, so Windows itself comes back to it
@@ -247,21 +318,6 @@ static class Ccd
         if (r == 1 /*DISP_CHANGE_RESTART*/) return true;
         if (r != 0) throw new Exception("Windows refused that orientation (error " + r + ").");
         return false;
-    }
-
-    // Put back an earlier on/off + main-display setup. If that fails, turn every connected screen on
-    // (extend) so the user is never left on a screen they can't see.
-    public static void Restore(List<Monitor> before, string mainKey)
-    {
-        try
-        {
-            Apply(before); Thread.Sleep(1500);
-            if (mainKey != null && before.Count > 1) SetPrimary(mainKey);
-        }
-        catch
-        {
-            try { SetDisplayConfig(0, null, 0, null, SDC_APPLY | 0x4 /*SDC_TOPOLOGY_EXTEND*/); } catch { }
-        }
     }
 
     static string ConnectionName(uint t)
@@ -322,6 +378,38 @@ static class Ccd
         if (r != 0 && r != 1) throw new Exception("Windows refused that mode (error " + r + ").");
     }
 
+    // The same for a monitor, with HDR paused meanwhile: with HDR on, some screens go dark when the refresh rate changes
+    // although Windows accepted the mode (seen with an LG 27GL850 over HDMI: 100 to 60 or 75 Hz).
+    // Returns something to tell the user, or null.
+    public static string SetModeSafely(Monitor m, int w, int h, int hz)
+    {
+        bool hdr = HdrState(m) == 2;
+        if (hdr) { Guard(() => SetHdr(m, false)); Thread.Sleep(300); }
+        try { Guard(() => SetMode(m.Gdi, w, h, hz)); }
+        catch { if (hdr) try { SetHdrSafely(m, true); } catch { } throw; }
+        if (!hdr) return null;
+        Thread.Sleep(300);
+        try { SetHdrSafely(m, true); return null; }
+        catch (Exception ex)
+        {
+            if (HdrState(m) == 1) return m.Name + " can't show HDR in this mode, so HDR is off now.";
+            throw ex;
+        }
+    }
+
+    // Switch HDR; if the screen goes dark with it, put it back. HDR can't be switched off on a dark screen, so first bring
+    // the screen back in a mode Windows picks, then switch HDR off, then return to the old mode.
+    public static void SetHdrSafely(Monitor m, bool on)
+    {
+        var before = Snapshot.Take(); bool was = HdrState(m) == 2;
+        SetHdr(m, on);
+        if (WaitFor(before.Keys, 2500)) return;
+        if (!before.RestoreSafeMode()) AllOnNow();
+        try { SetHdr(m, was); Thread.Sleep(300); } catch { }
+        bool exact = before.Restore();
+        throw new Exception(m.Name + " can't show HDR at this resolution and refresh rate, so " + (exact ? "it was put back." : "Windows picked another mode. Check that screen's settings."));
+    }
+
     // HDR. Windows 11 24H2+ has separate HDR info/set requests (15/16); older builds only the advanced-color ones (9/10).
     [StructLayout(LayoutKind.Sequential)] struct ADV_INFO { public HEADER header; public uint value; public uint colorEncoding; public uint bitsPerColorChannel; }
     [StructLayout(LayoutKind.Sequential)] struct ADV_INFO2 { public HEADER header; public uint value; public uint colorEncoding; public uint bitsPerColorChannel; public uint activeColorMode; }
@@ -349,6 +437,19 @@ static class Ccd
         s.header.type = 10;
         int r = DisplayConfigSetDeviceInfo(ref s);
         if (r != 0) throw new Exception("Windows refused to switch HDR (error " + r + ").");
+    }
+
+    // Put active monitors at these positions (by key). The one at 0,0 is the main display.
+    public static void Arrange(Dictionary<string, Point> at)
+    {
+        PATH[] act; MODE[] modes; Query(QDC_ONLY_ACTIVE, out act, out modes);
+        foreach (var p in act)
+        {
+            Point to; if (p.source.modeInfoIdx >= modes.Length || !at.TryGetValue(TKey(p), out to)) return;
+            modes[p.source.modeInfoIdx].posX = to.X; modes[p.source.modeInfoIdx].posY = to.Y;
+        }
+        int r = SetDisplayConfig((uint)act.Length, act, (uint)modes.Length, modes, SDC_APPLY | SDC_USE_SUPPLIED | SDC_SAVE_TO_DATABASE | SDC_ALLOW_CHANGES);
+        if (r != 0) throw new Exception("Couldn't arrange the screens (error " + r + ").");
     }
 
     // Make one active monitor the main display by shifting the desktop so it sits at 0,0.
@@ -511,6 +612,7 @@ class Popup : Form
     readonly Dictionary<string, int[]> pMode = new Dictionary<string, int[]>();
     readonly Dictionary<string, bool> pHdr = new Dictionary<string, bool>();
     string pMain;
+    string groupMain;   // main screen of the group that was picked: Windows may choose another one when screens come on
 
     // Group editor.
     readonly TextBox nameBox;
@@ -546,7 +648,7 @@ class Popup : Form
         };
         MouseMove += (s, e) =>
         {
-            mouse = Units(e.Location);
+            mouse = Units(e.Location); if (e.Location != lastMouse) { lastMouse = e.Location; focus = -1; }
             if (dragName != null && !dragging && (Math.Abs(mouse.X - dragStart.X) > 5 || Math.Abs(mouse.Y - dragStart.Y) > 5)) dragging = true;
             Invalidate();
         };
@@ -583,7 +685,7 @@ class Popup : Form
     public void ShowOnCursorScreen(string expandGdi = null, int startPage = 0)
     {
         var cur = Cursor.Position; var s = Screen.FromPoint(cur);
-        page = startPage; status = ""; expanded = null;
+        focus = -1; page = startPage; status = ""; expanded = null;
         Reload(s);
         if (expandGdi != null)
         {
@@ -641,7 +743,7 @@ class Popup : Form
         Left = Math.Max(wa.Left + 8, Math.Min(Left, wa.Right - Width - 8));
     }
 
-    void GoTo(int p) { page = p; status = ""; Measure(); Reposition(); Invalidate(); if (p == 2) { nameBox.Focus(); nameBox.SelectAll(); } else Focus(); }
+    void GoTo(int p) { focus = -1; page = p; status = ""; Measure(); Reposition(); Invalidate(); if (p == 2) { nameBox.Focus(); nameBox.SelectAll(); } else Focus(); }
 
     void Expand(string key)
     {
@@ -660,7 +762,7 @@ class Popup : Form
     int WantHdr(Ccd.Monitor m) { bool v; return hdr == 0 ? 0 : pHdr.TryGetValue(m.Key, out v) ? (v ? 2 : 1) : hdr; }
     bool HasPending { get { return pOn.Count + pRot.Count + pMode.Count + pHdr.Count > 0 || pMain != null; } }
 
-    void ClearPending() { pOn.Clear(); pRot.Clear(); pMode.Clear(); pHdr.Clear(); pMain = null; }
+    void ClearPending() { pOn.Clear(); pRot.Clear(); pMode.Clear(); pHdr.Clear(); pMain = null; groupMain = null; }
 
     // Drop staged values that match what Windows has now (or that no longer make sense).
     void TidyPending()
@@ -674,8 +776,12 @@ class Popup : Form
     // ---------- doing things ----------
 
     // Apply one change (or a set of them), then show the new state in place (or hand over to the 15 s box if that's on).
-    void Do(Action change, Action revert)
+    // The setup before the change is kept whole, so "revert" brings back everything; undoHdr covers HDR, which isn't part of it.
+    void Do(Action change, Action undoHdr = null)
     {
+        Ccd.Snapshot was = null;
+        try { was = Ccd.Snapshot.Take(); } catch (Exception ex) { status = ex.Message; Invalidate(); return; }
+        Action revert = () => { was.Restore(); if (undoHdr != null) undoHdr(); };
         // Remember where the panel sits on its own monitor (by monitor, not by Windows' display number, which can change),
         // so it comes back to the same spot even when Windows moves that monitor in the desktop layout.
         string homeKey = here; Point rel = Point.Empty; int relAnchor = 0;
@@ -685,6 +791,7 @@ class Popup : Form
         catch (Exception ex) { status = ex.Message; failed = true; }
         if (failed)
         {
+            if (!Ccd.AnyOn()) was.Restore();   // never leave the user without a picture
             // Part of it may have gone through. With the undo box on, go back; otherwise remember what is really on now.
             if (Prefs.Confirm) { try { revert(); } catch (Exception ex) { Log.Write(ex); } }
             else Changes.Done(null);
@@ -722,13 +829,12 @@ class Popup : Form
     void ApplyPending()
     {
         if (!HasPending) return;
-        var before = Active(); string mk = MainKey();
-        var undo = new List<Action>();
+        var undo = new List<Action>();   // HDR
         var wantOn = mons.Where(Want).ToList();
         string why = Ccd.WhyUnsafe(wantOn, mons);
         if (why != null) { status = why; Relayout(); return; }
         var on = new Dictionary<string, bool>(pOn); var rot = new Dictionary<string, int>(pRot);
-        var mode = new Dictionary<string, int[]>(pMode); var hd = new Dictionary<string, bool>(pHdr); string main = pMain;
+        var mode = new Dictionary<string, int[]>(pMode); var hd = new Dictionary<string, bool>(pHdr); string main = pMain ?? groupMain;
         ClearPending();
         Do(() =>
         {
@@ -738,31 +844,36 @@ class Popup : Form
             foreach (var kv in rot)
             {
                 var m = live(kv.Key); if (m == null) continue;
-                string g = m.Gdi; int prev = m.Orientation; if (Ccd.SetOrientation(g, kv.Value)) status = NeedsRestart;
-                undo.Add(() => { try { Ccd.SetOrientation(g, prev); } catch { } });
+                int o = kv.Value;
+                Ccd.Guard(() => { if (Ccd.SetOrientation(m.Gdi, o)) status = NeedsRestart; });
             }
+            // HDR first when it is being switched off, last when it is being switched on: mode changes are safer without it.
+            Action<bool> setHdr = on2 =>
+            {
+                foreach (var kv in hd.Where(x => x.Value == on2))
+                {
+                    var m = live(kv.Key); if (m == null) continue;
+                    bool prev = Ccd.HdrState(m) == 2; bool v = kv.Value;
+                    undo.Add(() => { try { Ccd.SetHdr(m, prev); } catch { } });
+                    Ccd.SetHdrSafely(m, v);
+                }
+            };
+            setHdr(false);
             foreach (var kv in mode)
             {
                 var m = live(kv.Key); if (m == null) continue;
-                string g = m.Gdi; var prev = Ccd.CurrentMode(g); Ccd.SetMode(g, kv.Value[0], kv.Value[1], kv.Value[2]);
-                if (prev != null) undo.Add(() => { try { Ccd.SetMode(g, prev[0], prev[1], prev[2]); } catch { } });
+                string note = Ccd.SetModeSafely(m, kv.Value[0], kv.Value[1], kv.Value[2]); if (note != null) status = note;
             }
-            foreach (var kv in hd)
-            {
-                var m = live(kv.Key); if (m == null) continue;
-                bool prev = Ccd.HdrState(m) == 2; var mm = m; Ccd.SetHdr(m, kv.Value);
-                undo.Add(() => { try { Ccd.SetHdr(mm, prev); } catch { } });
-            }
+            setHdr(true);
             if (main != null && wantOn.Count > 1)
             {
                 Thread.Sleep(300);
                 var pm = Ccd.List().FirstOrDefault(x => x.Key == main && x.Active);
-                if (pm != null && !pm.Primary) Ccd.SetPrimary(pm.Key);
+                if (pm != null && !pm.Primary) Ccd.Guard(() => Ccd.SetPrimary(pm.Key));
             }
         }, () =>
         {
             for (int i = undo.Count - 1; i >= 0; i--) undo[i]();
-            Ccd.Restore(before, mk);
         });
     }
 
@@ -770,7 +881,7 @@ class Popup : Form
     {
         if (Staged)
         {
-            bool v = !Want(m);
+            bool v = !Want(m); groupMain = null;
             if (!v)
             {
                 string why = Ccd.WhyUnsafe(mons.Where(x => x.Key != m.Key && Want(x)), mons);
@@ -781,12 +892,12 @@ class Popup : Form
             if (!v && WantMain() == m.Key) pMain = null;
             status = ""; LoadDetails(); Relayout(); return;
         }
-        var before = Active(); string mk = MainKey();
+        var before = Active();
         var want = m.Active ? before.Where(x => x.Key != m.Key).ToList() : before.Concat(new[] { m }).ToList();
         string why2 = Ccd.WhyUnsafe(want, mons);
         if (why2 != null) { status = why2; Invalidate(); return; }
         if (m.Active && expanded == m.Key) expanded = null;
-        Do(() => Ccd.Apply(want), () => Ccd.Restore(before, mk));
+        Do(() => Ccd.Apply(want));
     }
 
     void SetOnly(Ccd.Monitor m)
@@ -797,28 +908,27 @@ class Popup : Form
         if (Staged)
         {
             foreach (var x in mons) { if ((x.Key == m.Key) == x.Active) pOn.Remove(x.Key); else pOn[x.Key] = x.Key == m.Key; }
-            pMain = m.Primary ? null : m.Key; if (expanded != m.Key) expanded = null;
+            groupMain = null; pMain = m.Primary ? null : m.Key; if (expanded != m.Key) expanded = null;
             status = ""; Relayout(); return;
         }
-        var before = Active(); string mk = MainKey();
+        var before = Active();
         if (before.Count == 1 && before[0].Key == m.Key) return;
-        Do(() => Ccd.Apply(new[] { m }), () => Ccd.Restore(before, mk));
+        Do(() => Ccd.Apply(new[] { m }));
     }
 
     void AllOn()
     {
-        if (Staged) { foreach (var x in mons) { if (x.Active) pOn.Remove(x.Key); else pOn[x.Key] = true; } status = ""; Relayout(); return; }
-        var before = Active(); string mk = MainKey();
+        if (Staged) { groupMain = null; foreach (var x in mons) { if (x.Active) pOn.Remove(x.Key); else pOn[x.Key] = true; } status = ""; Relayout(); return; }
         if (mons.All(m => m.Active)) return;
-        Do(() => Ccd.Apply(mons), () => Ccd.Restore(before, mk));
+        Do(() => Ccd.Apply(mons));
     }
 
     void MakeMain(Ccd.Monitor m)
     {
         if (WantMain() == m.Key) { status = "To change the main display, switch it on for another screen."; Invalidate(); return; }
-        if (Staged) { pMain = m.Primary ? null : m.Key; status = ""; Invalidate(); return; }
-        string prev = MainKey(); string key = m.Key;
-        Do(() => Ccd.SetPrimary(key), () => { if (prev != null) try { Ccd.SetPrimary(prev); } catch { } });
+        if (Staged) { groupMain = null; pMain = m.Primary ? null : m.Key; status = ""; Invalidate(); return; }
+        string key = m.Key;
+        Do(() => Ccd.Guard(() => Ccd.SetPrimary(key)));
     }
 
     const string NeedsRestart = "Windows will finish rotating this screen after a restart.";
@@ -827,9 +937,8 @@ class Popup : Form
     {
         if (Staged) { if (o == m.Orientation) pRot.Remove(m.Key); else pRot[m.Key] = o; Invalidate(); return; }
         if (m.Orientation == o) return;
-        string g = m.Gdi; int prev = m.Orientation;
-        Do(() => { if (Ccd.SetOrientation(g, o)) status = NeedsRestart; },
-           () => { try { Ccd.SetOrientation(g, prev); } catch { } });
+        string g = m.Gdi;
+        Do(() => Ccd.Guard(() => { if (Ccd.SetOrientation(g, o)) status = NeedsRestart; }));
     }
 
     void SetMode(Ccd.Monitor m, int w, int h, int hz)
@@ -840,8 +949,7 @@ class Popup : Form
             if (w == curMode[0] && h == curMode[1] && hz == curMode[2]) pMode.Remove(m.Key); else pMode[m.Key] = new[] { w, h, hz };
             Invalidate(); return;
         }
-        int ow = curMode[0], oh = curMode[1], ohz = curMode[2]; string g = m.Gdi;
-        Do(() => Ccd.SetMode(g, w, h, hz), () => { try { Ccd.SetMode(g, ow, oh, ohz); } catch { } });
+        Do(() => { string note = Ccd.SetModeSafely(m, w, h, hz); if (note != null) status = note; });
     }
 
     void PickResolution(Ccd.Monitor m, Rectangle r)
@@ -868,7 +976,7 @@ class Popup : Form
         bool want = WantHdr(m) != 2;
         if (Staged) { if (want == (hdr == 2)) pHdr.Remove(m.Key); else pHdr[m.Key] = want; Invalidate(); return; }
         var mm = m; bool was = hdr == 2;
-        Do(() => Ccd.SetHdr(mm, want), () => { try { Ccd.SetHdr(mm, was); } catch { } });
+        Do(() => Ccd.SetHdrSafely(mm, want), () => { try { Ccd.SetHdr(mm, was); } catch { } });
     }
 
     void UseGroup(Groups.Group grp)
@@ -881,13 +989,12 @@ class Popup : Form
             if (why != null) { status = why; Invalidate(); return; }
             foreach (var x in mons) { bool v = grp.On.Contains(x.Name); if (v == x.Active) pOn.Remove(x.Key); else pOn[x.Key] = v; }
             var mm = want.FirstOrDefault(x => x.Name == grp.Main);
-            pMain = mm != null && !mm.Primary && want.Count > 1 ? mm.Key : null;
+            pMain = mm != null && !mm.Primary && want.Count > 1 ? mm.Key : null; groupMain = mm != null ? mm.Key : null;
             if (expanded != null && !want.Any(x => x.Key == expanded)) expanded = null;
             status = ""; LoadDetails(); Relayout(); return;
         }
         if (Groups.Matches(grp, mons)) return;
-        Action revert = null;
-        Do(() => { revert = Groups.Apply(grp); }, () => { if (revert != null) revert(); });
+        Do(() => Groups.Apply(grp));
     }
 
     bool GroupIsWanted(Groups.Group grp)
@@ -978,6 +1085,36 @@ class Popup : Form
         cms.Show(this, new Point(Px(r.X), Px(r.Bottom + 2)));
     }
 
+    bool Fits(string s, Rectangle r, TextFormatFlags fl)
+    {
+        int widest = s.Split(' ', '\n').Max(w => TextW(w, FSub));
+        return widest <= r.Width && TextRenderer.MeasureText(s, FSub, new Size(Px(r.Width), 0), fl).Height <= Px(r.Height);
+    }
+
+    // ---------- keyboard ----------
+
+    // Tab / Shift+Tab move through everything you can click, Enter or Space clicks it, the menu key or Shift+F10 right-clicks it.
+    int focus = -1; Point lastMouse;
+    protected override bool ProcessCmdKey(ref Message msg, Keys key)
+    {
+        if (key == Keys.Tab || key == (Keys.Tab | Keys.Shift))
+        {
+            var order = hits.Select((h, i) => i).Where(i => !hits.Take(i).Any(o => o.R == hits[i].R)).ToList(); if (order.Count == 0) return true;
+            int at = order.IndexOf(focus);
+            at = key == Keys.Tab ? at + 1 : (at < 0 ? order.Count : at) - 1;
+            if (page == 2 && (at < 0 || at >= order.Count)) { focus = -1; nameBox.Focus(); } // the name box is part of the round
+            else { focus = order[(at + order.Count) % order.Count]; if (nameBox.Focused) ActiveControl = null; }
+            Invalidate(); return true;
+        }
+        if (focus >= 0 && focus < hits.Count && !nameBox.Focused)
+        {
+            var h = hits[focus];
+            if (key == Keys.Enter || key == Keys.Space) { mouse = new Point(h.R.X + 4, h.R.Bottom - 2); if (h.Do != null) h.Do(); return true; }
+            if ((key == Keys.Apps || key == (Keys.F10 | Keys.Shift)) && h.RightDo != null) { mouse = new Point(h.R.X + 4, h.R.Bottom - 2); h.RightDo(); return true; }
+        }
+        return base.ProcessCmdKey(ref msg, key);
+    }
+
     // ---------- drawing ----------
 
     protected override void OnPaint(PaintEventArgs e)
@@ -985,6 +1122,7 @@ class Popup : Form
         var g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias;
         g.ScaleTransform(k, k);
         int need = Px(DoLayout(g));
+        if (focus >= 0 && focus < hits.Count) using (var gp = Round(Rectangle.Inflate(hits[focus].R, 1, 1), 6)) using (var pen = new Pen(Theme.TextC, 2f)) g.DrawPath(pen, gp);
         g.ResetTransform();
         using (var pen = new Pen(Theme.Border)) g.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
         // The window always fits what it shows: whatever changed (a message, a card, a page), fix the size right after this paint.
@@ -1023,8 +1161,11 @@ class Popup : Form
                 {
                     Fill(g, r, open ? Theme.AccentSoft : hov ? Theme.CardHover : Theme.Card, 4);
                     using (var gp = Round(r, 4)) using (var pen = new Pen(open || m.Primary ? Theme.Accent : Theme.Line, m.Primary ? 2f : 1f)) g.DrawPath(pen, gp);
-                    Txt(g, (m.Primary ? "★ " : "") + m.Name + (m.Key == here ? "\n(this screen)" : ""), FSub, r, Theme.TextC,
-                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+                    // what fits in the box: name and "(this screen)", only the name, or only its marks; the card below has it all
+                    string star = m.Primary ? "★ " : "", full = star + m.Name + (m.Key == here ? "\n(this screen)" : "");
+                    var fl = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix;
+                    string label = new[] { full, star + m.Name }.FirstOrDefault(s => Fits(s, r, fl)) ?? (m.Primary ? "★" : m.Key == here ? "●" : "");
+                    Txt(g, label, FSub, r, Theme.TextC, fl);
                 }
                 var mk = m.Key;
                 hits.Add(new Hit { R = r, Do = () => Expand(mk) });
@@ -1877,7 +2018,7 @@ class HotkeyWindow : NativeWindow
 // Startup + Start menu shortcuts, and an entry in Settings > Apps (HKCU only).
 static class Installer
 {
-    public const string Version = "1.5.0";
+    public const string Version = "1.6.0";
     const string AppName = "Monitors (MonitorSwitch)";
     const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\MonitorSwitch";
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool DeleteFile(string path);
@@ -1893,7 +2034,7 @@ static class Installer
             return System.IO.Path.Combine(root, "MonitorSwitch");
         }
     }
-    static readonly string[] OurFiles = { "MonitorSwitch.exe", "positions.txt", "MonitorSwitch.ico", "prefs.txt", "error.log", "groups.txt", "prefs.txt.tmp", "groups.txt.tmp" };
+    static readonly string[] OurFiles = { "MonitorSwitch.exe", "positions.txt", "MonitorSwitch.ico", "prefs.txt", "error.log", "groups.txt", "prefs.txt.tmp", "groups.txt.tmp", "layouts.txt", "layouts.txt.tmp" };
     public static string Exe { get { return System.IO.Path.Combine(Dir, "MonitorSwitch.exe"); } }
     static string Self { get { return System.IO.Path.GetFullPath(Application.ExecutablePath); } }
     public static bool RunningInstalled { get { return string.Equals(Self, System.IO.Path.GetFullPath(Exe), StringComparison.OrdinalIgnoreCase); } }
@@ -2298,6 +2439,7 @@ static class Prefs
         var l = Ccd.List();
         var p = l.FirstOrDefault(m => m.Primary);
         Change(() => { On = l.Where(m => m.Active).Select(m => m.Name).ToList(); Main = p != null ? p.Name : null; });
+        try { Layouts.Remember(l); } catch (Exception ex) { Log.Write(ex); }
     }
 
     // True while a screen of your setup isn't connected (yet): some take a while to come back after sleep.
@@ -2323,6 +2465,51 @@ static class Prefs
         var mm = l.FirstOrDefault(m => m.Name == Main && m.Active);
         if (mm != null && !mm.Primary && l.Count(m => m.Active) > 1) Ccd.SetPrimary(mm.Key);
         return true;
+    }
+}
+
+// How the screens were arranged, for each set of screens you have used. Only needed when Windows has forgotten it itself.
+// layouts.txt: one line per set, name / x / y / width / height for each screen, separated by tabs.
+static class Layouts
+{
+    static string FilePath { get { return System.IO.Path.Combine(Installer.Dir, "layouts.txt"); } }
+    static string NamesOf(string line) { var f = line.Split('\t'); return string.Join("\t", f.Where((x, i) => i % 5 == 0)); }
+
+    public static string Line(List<Ccd.Monitor> mons)
+    {
+        return string.Join("\t", mons.Where(m => m.Active).OrderBy(m => m.Name, StringComparer.Ordinal)
+            .Select(m => string.Format(System.Globalization.CultureInfo.InvariantCulture, "{0}\t{1}\t{2}\t{3}\t{4}", m.Name.Replace("\t", " "), m.X, m.Y, m.Width, m.Height)));
+    }
+
+    public static List<string> Merge(IEnumerable<string> old, string line)
+    { return new[] { line }.Concat(old.Where(l => NamesOf(l) != NamesOf(line))).Take(20).ToList(); }
+
+    public static void Remember(List<Ccd.Monitor> mons)
+    {
+        if (mons.Count(m => m.Active) < 2) return;
+        var old = System.IO.File.Exists(FilePath) ? System.IO.File.ReadAllLines(FilePath) : new string[0];
+        Prefs.WriteSafely(FilePath, Merge(old, Line(mons)));
+    }
+
+    // Where each active screen goes, or null if this set isn't known or a screen has another size now (they could overlap).
+    public static Dictionary<string, Point> Find(IEnumerable<string> lines, List<Ccd.Monitor> mons)
+    {
+        string now = Line(mons), hit = lines.FirstOrDefault(l => NamesOf(l) == NamesOf(now)); if (hit == null) return null;
+        string[] h = hit.Split('\t'), n = now.Split('\t'); if (h.Length != n.Length) return null;
+        var act = mons.Where(m => m.Active).OrderBy(m => m.Name, StringComparer.Ordinal).ToList(); var at = new Dictionary<string, Point>();
+        for (int i = 0; i < act.Count; i++)
+        {
+            int x, y; if (h[i * 5 + 3] != n[i * 5 + 3] || h[i * 5 + 4] != n[i * 5 + 4] || !int.TryParse(h[i * 5 + 1], out x) || !int.TryParse(h[i * 5 + 2], out y)) return null;
+            at[act[i].Key] = new Point(x, y);
+        }
+        return at.Values.Any(p => p == Point.Empty) ? at : null;
+    }
+
+    public static void Reapply()
+    {
+        if (!System.IO.File.Exists(FilePath)) return;
+        var at = Find(System.IO.File.ReadAllLines(FilePath), Ccd.List());
+        if (at != null) Ccd.Guard(() => Ccd.Arrange(at));
     }
 }
 
@@ -2391,12 +2578,12 @@ static class Groups
         var want = mons.Where(m => gr.On.Contains(m.Name)).ToList();
         if (want.Count == 0) throw new Exception("None of the monitors in \"" + gr.Name + "\" are connected.");
         var before = mons.Where(m => m.Active).ToList();
-        var pm = mons.FirstOrDefault(m => m.Primary); string beforeMain = pm != null ? pm.Key : null;
+        var was = Ccd.Snapshot.Take();
         bool sameSet = before.Select(m => m.Key).OrderBy(x => x).SequenceEqual(want.Select(m => m.Key).OrderBy(x => x));
         if (!sameSet) { Ccd.Apply(want); Thread.Sleep(1500); }
         var mm = Ccd.List().FirstOrDefault(m => m.Name == gr.Main && m.Active);
         if (mm != null && !mm.Primary && want.Count > 1) Ccd.SetPrimary(mm.Key);
-        return () => Ccd.Restore(before, beforeMain);
+        return () => was.Restore();
     }
 }
 
@@ -2424,7 +2611,7 @@ static class Program
     static string ShowEventName { get { return @"Local\MonitorSwitch_Show_" + UserTag; } }
     static string MutexName { get { return @"Local\MonitorSwitch_" + UserTag; } }
 
-    public static string Hotkey = "Win+Ctrl+M";   // null if both shortcuts were taken by other programs
+    public static string Hotkey = "Ctrl+Shift+Alt+M";   // null if both shortcuts were taken by other programs
 
     public static Icon MakeIcon()
     {
@@ -2489,13 +2676,10 @@ static class Program
         new Thread(() => { while (true) { ev.WaitOne(); show(); } }) { IsBackground = true }.Start();
 
         var hk = new HotkeyWindow(show);
-        // Win+Ctrl+M (Ctrl+Alt would clash with AltGr on many keyboard layouts). Fallback: Ctrl+Shift+Alt+M.
-        string hotkey = "Win+Ctrl+M";
-        if (!Win.RegisterHotKey(hk.Handle, 1, 0x0008 | 0x0002 | 0x4000, (uint)Keys.M))
-        {
-            hotkey = Win.RegisterHotKey(hk.Handle, 1, 0x0002 | 0x0004 | 0x0001 | 0x4000, (uint)Keys.M) ? "Ctrl+Shift+Alt+M" : null;
-        }
-
+        // Ctrl+Shift+Alt+M first: Windows 11 keeps Win+Ctrl+M for itself and refuses it. (Plain Ctrl+Alt would clash with AltGr.)
+        string hotkey = "Ctrl+Shift+Alt+M";
+        if (!Win.RegisterHotKey(hk.Handle, 1, 0x0002 | 0x0004 | 0x0001 | 0x4000, (uint)Keys.M))
+            hotkey = Win.RegisterHotKey(hk.Handle, 1, 0x0008 | 0x0002 | 0x4000, (uint)Keys.M) ? "Win+Ctrl+M" : null;
         Hotkey = hotkey;
         var tray = new NotifyIcon { Icon = MakeIcon(), Text = hotkey != null ? "Monitors (" + hotkey + ")" : "Monitors", Visible = true };
         tray.MouseUp += (s, e) => { if (e.Button == MouseButtons.Left) show(); };
@@ -2503,12 +2687,12 @@ static class Program
         menu.Items.Add("Open", null, (s, e) => show());
         menu.Items.Add("All monitors on", null, (s, e) =>
         {
-            List<Ccd.Monitor> all; List<Ccd.Monitor> before; string beforeMain = null;
-            try { all = Ccd.List(); before = all.Where(m => m.Active).ToList(); var pm = all.FirstOrDefault(m => m.Primary); if (pm != null) beforeMain = pm.Key; }
+            List<Ccd.Monitor> all; Ccd.Snapshot was;
+            try { all = Ccd.List(); was = Ccd.Snapshot.Take(); }
             catch (Exception ex) { MessageBox.Show(ex.Message, "Monitors"); return; }
             if (all.All(m => m.Active)) return;
             try { Ccd.Apply(all); } catch (Exception ex) { MessageBox.Show(ex.Message, "Monitors"); return; }
-            Changes.Done(() => Ccd.Restore(before, beforeMain));
+            Changes.Done(() => was.Restore());
         });
         menu.Items.Add("Settings", null, (s, e) => popup.BeginInvoke((Action)(() => popup.ShowOnCursorScreen(null, 1))));
         var groupsItem = new ToolStripMenuItem("Groups");
@@ -2594,7 +2778,7 @@ static class Program
                 {
                     var m = mons.FirstOrDefault(x => x.Name.Equals(args[1], StringComparison.OrdinalIgnoreCase));
                     if (m == null) { Console.WriteLine("Unknown monitor name."); return 2; }
-                    Ccd.SetPrimary(m.Key); Remember(); return 0;
+                    Ccd.Guard(() => Ccd.SetPrimary(m.Key)); Remember(); return 0;
                 }
                 case "--orient":
                 {
@@ -2602,7 +2786,7 @@ static class Program
                     if (m == null) { Console.WriteLine("Unknown monitor name."); return 2; }
                     int o = Array.FindIndex(new[] { "landscape", "portrait", "landscape-flipped", "portrait-flipped" }, n => n.Equals(args[2], StringComparison.OrdinalIgnoreCase));
                     if (o < 0) { Console.WriteLine("Orientation must be landscape, portrait, landscape-flipped or portrait-flipped."); return 2; }
-                    Ccd.SetOrientation(m.Gdi, o); return 0;
+                    Ccd.Guard(() => Ccd.SetOrientation(m.Gdi, o)); return 0;
                 }
                 case "--group":
                 {

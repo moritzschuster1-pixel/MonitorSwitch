@@ -7,7 +7,7 @@ if (-not (Test-Path $csc)) { throw "C# compiler not found at $csc (.NET Framewor
 
 $build = Join-Path $root 'build'
 New-Item -ItemType Directory -Force $build | Out-Null
-& $csc /nologo /codepage:65001 /target:winexe /optimize `
+& $csc /nologo /codepage:65001 /target:winexe /optimize /highentropyva+ `
     /win32icon:"$root\assets\MonitorSwitch.ico" /out:"$build\MonitorSwitch.exe" `
     /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Core.dll `
     "$root\src\MonitorSwitch.cs"
@@ -17,5 +17,5 @@ $p = Start-Process "$build\MonitorSwitch.exe" -ArgumentList '--install' -Wait -P
 if ($p.ExitCode -ne 0) { throw 'Install failed.' }
 $exe = Join-Path $env:LOCALAPPDATA 'MonitorSwitch\MonitorSwitch.exe'
 Start-Process $exe -ArgumentList '--background'
-Write-Host "Installed and started. Look for the button on each taskbar, or press Win+Ctrl+M."
+Write-Host "Installed and started. Look for the button on each taskbar, or press Ctrl+Shift+Alt+M."
 Write-Host "Uninstall: Settings > Apps > Monitors (MonitorSwitch), or run uninstall.ps1."

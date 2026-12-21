@@ -20,7 +20,7 @@ static class Tests
     {
         string dir = Path.Combine(Path.GetTempPath(), "MonitorSwitchTests-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir); Installer.DirForTests = dir;
-        try { Buttons(); Safety(); Settings(dir); GroupsAndPanel(); }
+        try { Buttons(); Safety(); Settings(dir); GroupsAndPanel(); Arrangement(); }
         catch (Exception ex) { Console.WriteLine(ex); failed++; }
         finally { Directory.Delete(dir, true); }
         Console.WriteLine(failed == 0 ? "All tests passed." : failed + " failed.");
@@ -76,6 +76,21 @@ static class Tests
         Check("no half-written file left behind", !File.Exists(Path.Combine(dir, "prefs.txt.tmp")));
     }
 
+    static Ccd.Monitor At(string name, uint id, int x, int w) { return new Ccd.Monitor { Name = name, TargetId = id, Active = true, X = x, Y = 0, Width = w, Height = 1440 }; }
+
+    static void Arrangement()
+    {
+        var saved = new List<Ccd.Monitor> { At("Left", 1, -2560, 2560), At("Middle", 2, 0, 2560), At("Right", 3, 2560, 2560) };
+        var lines = Layouts.Merge(new[] { Layouts.Line(new List<Ccd.Monitor> { At("Left", 1, 0, 2560), At("Middle", 2, 2560, 2560) }) }, Layouts.Line(saved));
+        var shuffled = new List<Ccd.Monitor> { At("Right", 3, 0, 2560), At("Left", 1, 2560, 2560), At("Middle", 2, 5120, 2560) };
+        var at = Layouts.Find(lines, shuffled);
+        Check("a shuffled arrangement is put back", at != null && at[saved[0].Key].X == -2560 && at[saved[1].Key].X == 0 && at[saved[2].Key].X == 2560);
+        Check("each set of screens has its own arrangement", lines.Count == 2 && Layouts.Merge(lines, Layouts.Line(shuffled)).Count == 2);
+        shuffled[0].Width = 1440;
+        Check("an arrangement for other sizes isn't used", Layouts.Find(lines, shuffled) == null);
+        Check("an unknown set is left alone", Layouts.Find(lines, new List<Ccd.Monitor> { At("Other", 9, 0, 100) }) == null);
+    }
+
     static object Call(Popup p, string name, params object[] args) { return typeof(Popup).GetMethod(name, BindingFlags.NonPublic | BindingFlags.Instance).Invoke(p, args); }
     static T Get<T>(Popup p, string name) { return (T)typeof(Popup).GetField(name, BindingFlags.NonPublic | BindingFlags.Instance).GetValue(p); }
 
@@ -102,6 +117,15 @@ static class Tests
             Get<List<string>>(p, "editOn").Clear(); Get<List<string>>(p, "editOn").Add("Z");
             Get<System.Windows.Forms.TextBox>(p, "nameBox").Text = "gaming"; Call(p, "SaveEditedGroup");
             Check("a new group can't overwrite one with the same name", Groups.Find("Gaming").On.Count == 2 && Get<string>(p, "status").Contains("already"));
+            Call(p, "EditGroup", Groups.Find("Gaming")); Call(p, "SaveEditedGroup");
+            // a group whose main screen is main already: it still has to be set again after the other screens come on
+            var mons = new List<Ccd.Monitor> { At("A", 1, 0, 2560), M("B") }; mons[0].Primary = true;
+            Prefs.ApplyButton = true;   // ticks only: nothing here may reach the real screens
+            typeof(Popup).GetField("mons", BindingFlags.NonPublic | BindingFlags.Instance).SetValue(p, mons);
+            Call(p, "UseGroup", new Groups.Group { Name = "G", Main = "A", On = new List<string> { "A", "B" } });
+            Check("a group's main screen is set even if it was main before", Get<string>(p, "groupMain") == mons[0].Key);
+            Call(p, "ToggleScreen", mons[1]);
+            Check("changing the ticks by hand forgets the group's main screen", Get<string>(p, "groupMain") == null);
             Call(p, "EditGroup", Groups.Find("Gaming")); Call(p, "SaveEditedGroup");
             Check("saving an edited group under its own name works", Get<string>(p, "status") == "" && Groups.All.Count == 2);
         }
